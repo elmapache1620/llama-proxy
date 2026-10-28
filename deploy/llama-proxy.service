@@ -1,0 +1,18 @@
+[Unit]
+Description=llama-proxy — terminal-side model router (InferenceHost endpoint, REV-4/C12)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/llama-proxy
+EnvironmentFile=/opt/llama-proxy/env.d/keys
+ExecStart=/opt/llama-proxy/llama-proxy --config /opt/llama-proxy/config.yaml
+Restart=always
+RestartSec=2
+# light hardening — LAN service
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

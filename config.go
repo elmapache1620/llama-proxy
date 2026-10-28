@@ -1,0 +1,133 @@
+package main
+
+import (
+	"fmt"
+	"log"
+	"os"
+
+	"gopkg.in/yaml.v3"
+)
+
+// ProxyConfig — router-level settings (config.yaml: proxy).
+// Durations are plain integer SECONDS — avoids the yaml.v3 time.Duration type mismatch
+// that made the old Go prototype's loadConfig unusable.
+type ProxyConfig struct {
+	Listen         string `yaml:"listen"`
+	StartPort      int    `yaml:"start_port"`
+	MaxPorts       int    `yaml:"max_ports"`
+	HealthTimeout  int    `yaml:"health_timeout"`  // seconds (v2 lazy-start lane)
+	RequestTimeout int    `yaml:"request_timeout"` // seconds, wall-clock cap per request (C9.3)
+	ServiceKeyEnv  string `yaml:"service_key_env"`
+	UpstreamKeyEnv string `yaml:"upstream_key_env"`
+	DBPath         string `yaml:"db_path"`
+	RetryAfter     int    `yaml:"retry_after"`     // seconds, sent with 503 model_not_loaded (C12.6)
+	ModelsInterval int    `yaml:"models_interval"` // seconds, upstream /v1/models poll
+	MaxBodyBytes   int64  `yaml:"max_body_bytes"`  // request body cap
+}
+
+// ModelConfig — one model the router can route to.
+type ModelConfig struct {
+	Upstream      string   `yaml:"upstream"`       // static base URL of a running server (v1 phase)
+	UpstreamNames []string `yaml:"upstream_names"` // names the upstream may report for this model
+	CheckEndpoint string   `yaml:"check_endpoint"`
+	MaxModelLen   int      `yaml:"max_model_len"` // C5.2 / T1
+	HFRepo        string   `yaml:"hf_repo"`
+	Revision      string   `yaml:"revision"` // C5.3 (informational here; the pin lives in ops/serve-*.sh)
+	CostPer1M     float64  `yaml:"cost_per_1m"`     // telemetry-only, never billed
+	OutCostPer1M  float64  `yaml:"out_cost_per_1m"` // telemetry-only, never billed
+	Cmd           string   `yaml:"cmd"` // v2 lazy-start lane; IGNORED in v1 (manual-swap phase)
+}
+
+type Config struct {
+	Proxy  ProxyConfig            `yaml:"proxy"`
+	Models map[string]ModelConfig `yaml:"models"`
+}
+
+func loadConfig(path string) (Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("read config: %w", err)
+	}
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return Config{}, fmt.Errorf("parse config: %w", err)
+	}
+	if cfg.Proxy.Listen == "" {
+		cfg.Proxy.Listen = "0.0.0.0:8080" // decided 2026-10-27; ufw on inferencehost restricts to the portal host
+	}
+	if cfg.Proxy.StartPort == 0 {
+		cfg.Proxy.StartPort = 5800
+	}
+	if cfg.Proxy.MaxPorts == 0 {
+		cfg.Proxy.MaxPorts = 301
+	}
+	if cfg.Proxy.HealthTimeout == 0 {
+		cfg.Proxy.HealthTimeout = 600
+	}
+	if cfg.Proxy.RequestTimeout == 0 {
+		cfg.Proxy.RequestTimeout = 900
+	}
+	if cfg.Proxy.ServiceKeyEnv == "" {
+		cfg.Proxy.ServiceKeyEnv = "LLAMA_PROXY_SERVICE_KEY"
+	}
+	if cfg.Proxy.UpstreamKeyEnv == "" {
+		cfg.Proxy.UpstreamKeyEnv = "VLLM_API_KEY"
+	}
+	if cfg.Proxy.DBPath == "" {
+		cfg.Proxy.DBPath = "llama_proxy.db"
+	}
+	if cfg.Proxy.RetryAfter == 0 {
+		cfg.Proxy.RetryAfter = 180
+	}
+	if cfg.Proxy.ModelsInterval == 0 {
+		cfg.Proxy.ModelsInterval = 2
+	}
+	if cfg.Proxy.MaxBodyBytes == 0 {
+		cfg.Proxy.MaxBodyBytes = 32 << 20
+	}
+	if len(cfg.Models) == 0 {
+		return Config{}, fmt.Errorf("no models configured")
+	}
+	// Dev/test overrides (env only, never in the committed config):
+	if base := os.Getenv("VLLM_UPSTREAM_BASE"); base != "" {
+		for name, m := range cfg.Models {
+			m.Upstream = base
+			cfg.Models[name] = m
+		}
+		log.Printf("config: VLLM_UPSTREAM_BASE override → %s", base)
+	}
+	if l := os.Getenv("LLAMA_PROXY_LISTEN"); l != "" {
+		cfg.Proxy.Listen = l
+		log.Printf("config: LLAMA_PROXY_LISTEN override → %s", l)
+	}
+	for name, m := range cfg.Models {
+		if m.Upstream == "" && m.Cmd == "" {
+			return Config{}, fmt.Errorf("model %q: needs 'upstream' (v1) or 'cmd' (v2)", name)
+		}
+		if m.Cmd != "" {
+			log.Printf("config: model %q has cmd (v2 lazy-start) — ignored in v1 static-upstream phase", name)
+		}
+		if m.CheckEndpoint == "" {
+			m.CheckEndpoint = "/health"
+		}
+		cfg.Models[name] = ModelConfig{
+			Upstream:      trimSlash(m.Upstream),
+			UpstreamNames: m.UpstreamNames,
+			CheckEndpoint: m.CheckEndpoint,
+			MaxModelLen:   m.MaxModelLen,
+			HFRepo:        m.HFRepo,
+			Revision:      m.Revision,
+			CostPer1M:     m.CostPer1M,
+			OutCostPer1M:  m.OutCostPer1M,
+			Cmd:           m.Cmd,
+		}
+	}
+	return cfg, nil
+}
+
+func trimSlash(s string) string {
+	for len(s) > 0 && s[len(s)-1] == '/' {
+		s = s[:len(s)-1]
+	}
+	return s
+}

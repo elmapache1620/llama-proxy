@@ -12,7 +12,7 @@ check() { local name=$1 want=$2 got=$3
 
 check "T2 no-key 401"      401 "$(curl -s -o /dev/null -w '%{http_code}' $ROUTER/v1/models)"
 check "T1 models 200"      200 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KEY" $ROUTER/v1/models)"
-check "health 200"         200 "$(curl -s -o /dev/null -w '%{http_code}' $ROUTER/health)"
+check "health 200"         200 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KEY" $ROUTER/health)"
 check "metrics series"     yes "$([ "$(curl -s -H "Authorization: Bearer $KEY" $ROUTER/metrics | grep -c '^vllm:')" -gt 50 ] && echo yes)"
 check "billing 401 nokey"  401 "$(curl -s -o /dev/null -w '%{http_code}' $ROUTER/v1/billing/usage)"
 check "billing 200 key"    200 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KEY" $ROUTER/v1/billing/usage)"

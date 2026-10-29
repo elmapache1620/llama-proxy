@@ -4,9 +4,9 @@
 set -uo pipefail
 ROUTER=${ROUTER:-http://<ROUTER_HOST>:8080}
 KEY=${KEY:?set KEY=<service key>}
-pass=*** fail=0
+pass=0 fail=0
 check() { local name=$1 want=$2 got=$3
-  if [ "$got" = "$want" ]; then echo "PASS $name"; pass=***
+  if [ "$got" = "$want" ]; then echo "PASS $name"; pass=$((pass+1))
   else echo "FAIL $name (want $want, got ${got:0:80})"; fail=$((fail+1)); fi
 }
 

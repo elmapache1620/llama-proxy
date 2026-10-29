@@ -101,10 +101,10 @@ echo $! > "$DIR/vllm.pid"   # informational only — discovery above no longer r
 
 echo "[3/3] waiting for readiness (max 600s)"
 for i in $(seq 1 600); do
-  if curl -fsS -H "Authorization: Bearer ***" \
+  if curl -fsS -H "Authorization: Bearer $VLLM_API_KEY" \
        http://127.0.0.1:8000/v1/models 2>/dev/null | grep -q "\"$SERVED_NAME\""; then
     echo "CUTOVER DONE — vLLM ready after ${i}s (served name $SERVED_NAME confirmed)"
-    curl -fsS -H "Authorization: Bearer ***" http://127.0.0.1:8000/v1/models
+    curl -fsS -H "Authorization: Bearer $VLLM_API_KEY" http://127.0.0.1:8000/v1/models
     exit 0
   fi
   sleep 1

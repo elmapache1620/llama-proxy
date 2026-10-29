@@ -16,10 +16,13 @@ type PortPool struct {
 	max   int
 	next  int
 	free  []int
+	held  map[int]bool // ports currently out (makes Release idempotent)
 }
 
 func NewPortPool(start, max int) *PortPool {
-	return &PortPool{start: start, max: max}
+	// next MUST start at `start`: the zero value hands out ports 0,1,2… —
+	// privileged-port bind failures (found 10-29 when v2 first exercised the pool).
+	return &PortPool{start: start, max: max, next: start, held: make(map[int]bool)}
 }
 
 func (p *PortPool) Acquire() (int, error) {
@@ -28,6 +31,7 @@ func (p *PortPool) Acquire() (int, error) {
 	if len(p.free) > 0 {
 		port := p.free[len(p.free)-1]
 		p.free = p.free[:len(p.free)-1]
+		p.held[port] = true
 		return port, nil
 	}
 	if p.next-p.start >= p.max {
@@ -35,15 +39,22 @@ func (p *PortPool) Acquire() (int, error) {
 	}
 	port := p.next
 	p.next++
+	p.held[port] = true
 	return port, nil
 }
 
 // Release returns a port to the pool when its model stops (v2 lane).
+// Idempotent: releasing a port that is not (or no longer) held is a no-op,
+// so rollback + normal-completion paths can both call it safely.
 func (p *PortPool) Release(port int) {
 	if port < p.start || port >= p.start+p.max {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if !p.held[port] {
+		return
+	}
+	delete(p.held, port)
 	p.free = append(p.free, port)
 }

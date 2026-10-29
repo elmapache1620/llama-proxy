@@ -23,6 +23,12 @@ type ProxyConfig struct {
 	RetryAfter     int    `yaml:"retry_after"`     // seconds, sent with 503 model_not_loaded (C12.6)
 	ModelsInterval int    `yaml:"models_interval"` // seconds, upstream /v1/models poll
 	MaxBodyBytes   int64  `yaml:"max_body_bytes"`  // request body cap
+	// ── v2 swap scheduler (Model-swap v2, Q-1 hub spec 10-28) ──
+	Desired      string `yaml:"desired"`       // model the router should have loaded at boot (optional)
+	DemandLoad   bool   `yaml:"demand_load"`   // a cold request triggers a background load (fallback); the request itself still gets fast 503+Retry-After (C12.6)
+	SwapCooldown int    `yaml:"swap_cooldown"` // seconds; after a FAILED load of model M, do not retry M for this long
+	StopCmd      string `yaml:"stop_cmd"`      // template run to stop the OLD model's session ({port} = its listener port); REQUIRED for sequenced swaps on one GPU
+	StopTimeout  int    `yaml:"stop_timeout"`  // seconds allowed for stop_cmd (must cover the script's TERM grace)
 }
 
 // ModelConfig — one model the router can route to.
@@ -32,10 +38,11 @@ type ModelConfig struct {
 	CheckEndpoint string   `yaml:"check_endpoint"`
 	MaxModelLen   int      `yaml:"max_model_len"` // C5.2 / T1
 	HFRepo        string   `yaml:"hf_repo"`
-	Revision      string   `yaml:"revision"` // C5.3 (informational here; the pin lives in ops/serve-*.sh)
+	Revision      string   `yaml:"revision"`        // C5.3 (informational here; the pin lives in ops/serve-*.sh)
 	CostPer1M     float64  `yaml:"cost_per_1m"`     // telemetry-only, never billed
 	OutCostPer1M  float64  `yaml:"out_cost_per_1m"` // telemetry-only, never billed
-	Cmd           string   `yaml:"cmd"` // v2 lazy-start lane; IGNORED in v1 (manual-swap phase)
+	Cmd           string   `yaml:"cmd"`             // v2 lazy-start lane: shell command that starts this model's vLLM session; {port} is replaced with the assigned pool port. Ignored in v1 deployments (no cmd configured).
+	CmdDir        string   `yaml:"cmd_dir"`         // working directory for cmd (default: router's cwd)
 }
 
 type Config struct {
@@ -85,8 +92,19 @@ func loadConfig(path string) (Config, error) {
 	if cfg.Proxy.MaxBodyBytes == 0 {
 		cfg.Proxy.MaxBodyBytes = 32 << 20
 	}
+	if cfg.Proxy.SwapCooldown == 0 {
+		cfg.Proxy.SwapCooldown = 300
+	}
+	if cfg.Proxy.StopTimeout == 0 {
+		cfg.Proxy.StopTimeout = 150
+	}
 	if len(cfg.Models) == 0 {
 		return Config{}, fmt.Errorf("no models configured")
+	}
+	if cfg.Proxy.Desired != "" {
+		if _, ok := cfg.Models[cfg.Proxy.Desired]; !ok {
+			return Config{}, fmt.Errorf("proxy.desired %q is not a configured model", cfg.Proxy.Desired)
+		}
 	}
 	// Dev/test overrides (env only, never in the committed config):
 	if base := os.Getenv("VLLM_UPSTREAM_BASE"); base != "" {
@@ -105,7 +123,7 @@ func loadConfig(path string) (Config, error) {
 			return Config{}, fmt.Errorf("model %q: needs 'upstream' (v1) or 'cmd' (v2)", name)
 		}
 		if m.Cmd != "" {
-			log.Printf("config: model %q has cmd (v2 lazy-start) — ignored in v1 static-upstream phase", name)
+			log.Printf("config: model %q has cmd (v2 lazy-start lane) — router may start it on a pool port", name)
 		}
 		if m.CheckEndpoint == "" {
 			m.CheckEndpoint = "/health"
@@ -120,6 +138,7 @@ func loadConfig(path string) (Config, error) {
 			CostPer1M:     m.CostPer1M,
 			OutCostPer1M:  m.OutCostPer1M,
 			Cmd:           m.Cmd,
+			CmdDir:        m.CmdDir,
 		}
 	}
 	return cfg, nil

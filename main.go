@@ -8,6 +8,11 @@
 //	(one model at a time, operator swaps via llama-proxy/ops/switch-model.sh).
 //	The router polls upstream /v1/models and answers cold models with fast
 //	503 + Retry-After (C12.6) — it never starts, stops or warms models.
+//	v2 (this build): router-managed model start/stop on the port pool —
+//	config-driven desired model + /admin/swap control endpoint, background
+//	sequenced swaps (start new on pool port → health → routing flip → stop old),
+//	demand-load fallback, swap-state on /metrics. C12.6 semantics unchanged:
+//	cold requests still get the fast 503 + Retry-After, portal never waits.
 //
 //	Contract: REV-4 portal bundle (~/Downloads/2026-10-25-REV-4 …), C12 in 07.
 //	JWT code from the old prototype was DELETED per the 2026-10-27 decision.
@@ -62,6 +67,16 @@ func main() {
 	}
 	defer p.Close()
 
+	// v2: boot-time desired model (config `proxy.desired`) — background swap
+	// if it isn't already loaded; no-op otherwise.
+	if cfg.Proxy.Desired != "" {
+		if status, msg := p.RequestSwap(cfg.Proxy.Desired); status == http.StatusAccepted {
+			log.Printf("boot: desired model %q → background swap started", cfg.Proxy.Desired)
+		} else {
+			log.Printf("boot: desired model %q → %d (%s)", cfg.Proxy.Desired, status, msg)
+		}
+	}
+
 	ln, err := net.Listen("tcp", cfg.Proxy.Listen)
 	if err != nil {
 		log.Fatalf("listen %s: %v", cfg.Proxy.Listen, err)
@@ -71,7 +86,7 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
-		log.Printf("llama-proxy v1 listening on %s — %d model(s) configured", cfg.Proxy.Listen, len(cfg.Models))
+		log.Printf("llama-proxy v2 listening on %s — %d model(s) configured", cfg.Proxy.Listen, len(cfg.Models))
 		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("serve: %v", err)
 		}

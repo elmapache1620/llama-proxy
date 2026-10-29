@@ -10,9 +10,11 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os/exec"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -39,6 +41,21 @@ type Proxy struct {
 
 	mu     sync.RWMutex
 	loaded map[string]map[string]bool // upstream base → model names currently loaded there
+	// deadBases — bases the router just STOPPED: polling a dying process can
+	// still succeed for seconds after stop, and "keep last known on failure"
+	// would then advertise a dead model as ready (routing to a dead base → 502).
+	// modelReady is forced false for these bases until the window expires; a
+	// successful poll (e.g. operator restarted the session) clears the mark.
+	deadBases map[string]time.Time
+
+	// ── v2 swap scheduler state ──
+	swapMu   sync.Mutex
+	swap     SwapInfo
+	desired  string
+	dynamic  map[string]string    // model → router-started session base (pool port)
+	children map[string]*exec.Cmd // model → router-owned session process
+	cooldown map[string]time.Time // model → earliest retry after a failed load
+	closed   atomic.Bool          // set on shutdown; runSwap bails and cleans up
 }
 
 func NewProxy(cfg Config, serviceKey, upstreamKey string) (*Proxy, error) {
@@ -52,10 +69,15 @@ func NewProxy(cfg Config, serviceKey, upstreamKey string) (*Proxy, error) {
 		upstreamKey: upstreamKey,
 		// No global client timeout: per-request context governs (C9.3) and
 		// client disconnect cancels the upstream request (C12.7).
-		client: &http.Client{},
-		db:     db,
-		pool:   NewPortPool(cfg.Proxy.StartPort, cfg.Proxy.MaxPorts),
-		loaded: make(map[string]map[string]bool),
+		client:    &http.Client{},
+		db:        db,
+		pool:      NewPortPool(cfg.Proxy.StartPort, cfg.Proxy.MaxPorts),
+		loaded:    make(map[string]map[string]bool),
+		deadBases: make(map[string]time.Time),
+		dynamic:   make(map[string]string),
+		children:  make(map[string]*exec.Cmd),
+		cooldown:  make(map[string]time.Time),
+		swap:      SwapInfo{Phase: phaseIdle}, // zero value would be "" — RequestSwap would see it as "busy"
 	}
 	p.refreshModels(context.Background())
 	go p.pollLoop()
@@ -72,8 +94,9 @@ func (p *Proxy) pollLoop() {
 	}
 }
 
-// refreshModels asks each distinct upstream which models it has loaded.
-// On failure the last known set is kept (no flapping during a swap).
+// refreshModels asks each distinct upstream — static AND router-started pool
+// sessions — which models it has loaded. On failure the last known set is kept
+// (no flapping during a swap).
 func (p *Proxy) refreshModels(ctx context.Context) {
 	bases := map[string]bool{}
 	for _, m := range p.cfg.Models {
@@ -81,6 +104,11 @@ func (p *Proxy) refreshModels(ctx context.Context) {
 			bases[m.Upstream] = true
 		}
 	}
+	p.swapMu.Lock()
+	for _, b := range p.dynamic {
+		bases[b] = true
+	}
+	p.swapMu.Unlock()
 	for base := range bases {
 		cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		req, err := http.NewRequestWithContext(cctx, http.MethodGet, base+"/v1/models", nil)
@@ -114,6 +142,7 @@ func (p *Proxy) refreshModels(ctx context.Context) {
 		}
 		p.mu.Lock()
 		p.loaded[base] = set
+		delete(p.deadBases, base) // base answered fresh — it is (back) alive
 		p.mu.Unlock()
 		log.Printf("models poll %s: loaded %v", base, setKeys(set))
 	}
@@ -143,16 +172,52 @@ func (p *Proxy) resolveModel(name string) (string, bool) {
 	return "", false
 }
 
+// effectiveBase — where a model is served RIGHT NOW: a router-started pool
+// session if one exists (v2), else its static upstream (v1).
+func (p *Proxy) effectiveBase(name string) string {
+	if b := p.dynamicBase(name); b != "" {
+		return b
+	}
+	if m, ok := p.cfg.Models[name]; ok {
+		return m.Upstream
+	}
+	return ""
+}
+
+func (p *Proxy) clearLoaded(base string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.loaded[base] = map[string]bool{}
+	// The session we just stopped may still answer polls while it dies (TERM
+	// grace). Hold the base "dead" for the stop window so modelReady cannot
+	// flap back to true on a dying process.
+	p.deadBases[base] = time.Now().Add(time.Duration(p.cfg.Proxy.StopTimeout) * time.Second)
+}
+
 func (p *Proxy) modelReady(name string) bool {
 	m, ok := p.cfg.Models[name]
-	if !ok || m.Upstream == "" {
+	if !ok {
+		return false
+	}
+	base := p.effectiveBase(name)
+	if base == "" {
 		return false
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	set, ok := p.loaded[m.Upstream]
+	if until, ok := p.deadBases[base]; ok && time.Now().Before(until) {
+		return false
+	}
+	set, ok := p.loaded[base]
 	if !ok {
 		return false
+	}
+	// The canonical config key counts as a match: v2 serve scripts launch
+	// with --served-model-name = the config key, and many configs carry no
+	// upstream_names at all. (Checking aliases only was a latent v1 bug —
+	// an alias-less model could never become ready. Found 10-29 in v2 tests.)
+	if set[name] {
+		return true
 	}
 	for _, n := range m.UpstreamNames {
 		if set[n] {
@@ -171,9 +236,16 @@ func (p *Proxy) loadedNameFor(canonical string) string {
 	if !ok {
 		return ""
 	}
+	base := p.effectiveBase(canonical)
+	if base == "" {
+		return ""
+	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if set, ok := p.loaded[m.Upstream]; ok {
+	if set, ok := p.loaded[base]; ok {
+		if set[canonical] {
+			return canonical
+		}
 		for _, n := range m.UpstreamNames {
 			if set[n] {
 				return n
@@ -214,7 +286,7 @@ func (p *Proxy) rewriteModelField(body []byte, canonical string) []byte {
 func (p *Proxy) firstReadyUpstream() (string, bool) {
 	for _, n := range sortedModelNames(p.cfg.Models) {
 		if p.modelReady(n) {
-			return p.cfg.Models[n].Upstream, true
+			return p.effectiveBase(n), true
 		}
 	}
 	return "", false
@@ -254,12 +326,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "/v1/billing/usage" && r.Method == http.MethodGet:
 		p.handleBilling(w, r)
 	case path == "/metrics" && r.Method == http.MethodGet:
-		p.forwardUpstreamRoute(w, r, "/metrics")
+		p.forwardMetricsRoute(w, r)
 	case path == "/health" && r.Method == http.MethodGet:
 		p.forwardUpstreamRoute(w, r, "/health")
+	// v2 swap control (terminal-side; the portal never calls these — C12)
+	case path == "/admin/swap" && r.Method == http.MethodGet:
+		p.handleSwapState(w)
+	case path == "/admin/swap" && r.Method == http.MethodPost:
+		p.handleSwapSet(w, r)
+	case path == "/admin/swap/abort" && r.Method == http.MethodPost:
+		p.handleSwapAbort(w)
 	default:
 		writeError(w, http.StatusNotFound, "not_found",
-			"route not allowed (C12.4): /v1/chat/completions, /v1/models, /v1/billing/usage, /tokenize, /metrics, /health")
+			"route not allowed (C12.4): /v1/chat/completions, /v1/models, /v1/billing/usage, /tokenize, /metrics, /health, /admin/swap (GET/POST), /admin/swap/abort (POST)")
 	}
 }
 
@@ -285,7 +364,9 @@ func (p *Proxy) forwardModelRoute(w http.ResponseWriter, r *http.Request, target
 	}
 	if !p.modelReady(canonical) {
 		// C12.6: answer cold at once — fast 503 + Retry-After, never wait through a load.
-		// The portal never warms models; the operator swaps (ops/switch-model.sh).
+		// v2 fallback (spec item 1): if the router can start this model, kick the
+		// load off in the background NOW — this request still gets the fast 503.
+		p.maybeDemandLoad(canonical)
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", p.cfg.Proxy.RetryAfter))
 		writeError(w, http.StatusServiceUnavailable, "model_not_loaded",
 			fmt.Sprintf("model %q is not currently loaded on this endpoint — retry after %ds", canonical, p.cfg.Proxy.RetryAfter))
@@ -293,50 +374,64 @@ func (p *Proxy) forwardModelRoute(w http.ResponseWriter, r *http.Request, target
 	}
 	// Translate the served name to the name the upstream currently accepts (C5.1).
 	body = p.rewriteModelField(body, canonical)
-	p.forward(w, r, p.cfg.Models[canonical].Upstream+targetPath, body, canonical)
+	p.forward(w, r, p.effectiveBase(canonical)+targetPath, body, canonical, nil, nil)
 }
 
-// forwardUpstreamRoute — GET passthroughs (metrics, health): to ?model='s upstream,
-// else the first ready upstream, else the first configured one.
-func (p *Proxy) forwardUpstreamRoute(w http.ResponseWriter, r *http.Request, targetPath string) {
-	var base string
+// upstreamBaseFor — target for GET passthroughs: ?model='s effective upstream
+// first, else the first ready upstream, else the first configured one.
+// Returns (base, httpStatus, errType, msg) — status 0 = OK.
+func (p *Proxy) upstreamBaseFor(r *http.Request) (string, int, string, string) {
 	if name := r.URL.Query().Get("model"); name != "" {
 		canonical, ok := p.resolveModel(name)
 		if !ok {
-			writeError(w, http.StatusNotFound, "model_not_found", fmt.Sprintf("unknown model %q", name))
-			return
+			return "", http.StatusNotFound, "model_not_found", fmt.Sprintf("unknown model %q", name)
 		}
-		if base = p.cfg.Models[canonical].Upstream; base == "" {
-			writeError(w, http.StatusServiceUnavailable, "model_not_loaded",
-				fmt.Sprintf("model %q has no static upstream in v1", canonical))
-			return
+		if base := p.effectiveBase(canonical); base != "" {
+			return base, 0, "", ""
 		}
-	} else {
-		var ok bool
-		base, ok = p.firstReadyUpstream()
-		if !ok {
-			for _, n := range sortedModelNames(p.cfg.Models) { // engine may be mid-swap: fall back to first configured
-				if p.cfg.Models[n].Upstream != "" {
-					base = p.cfg.Models[n].Upstream
-					ok = true
-					break
-				}
-			}
-		}
-		if !ok {
-			writeError(w, http.StatusServiceUnavailable, "no_upstream", "no model upstream configured")
-			return
+		return "", http.StatusServiceUnavailable, "model_not_loaded", fmt.Sprintf("model %q has no upstream", canonical)
+	}
+	if base, ok := p.firstReadyUpstream(); ok {
+		return base, 0, "", ""
+	}
+	for _, n := range sortedModelNames(p.cfg.Models) { // engine may be mid-swap: fall back to first configured
+		if b := p.effectiveBase(n); b != "" {
+			return b, 0, "", ""
 		}
 	}
-	p.forward(w, r, base+targetPath, nil, "")
+	return "", http.StatusServiceUnavailable, "no_upstream", "no model upstream configured"
+}
+
+// forwardUpstreamRoute — GET passthroughs (health).
+func (p *Proxy) forwardUpstreamRoute(w http.ResponseWriter, r *http.Request, targetPath string) {
+	base, status, etype, msg := p.upstreamBaseFor(r)
+	if status != 0 {
+		writeError(w, status, etype, msg)
+		return
+	}
+	p.forward(w, r, base+targetPath, nil, "", nil, nil)
+}
+
+// forwardMetricsRoute — /metrics: upstream vLLM series + the router's own
+// swap-state series appended (Content-Length stripped so the combined document
+// streams as one chunked response).
+func (p *Proxy) forwardMetricsRoute(w http.ResponseWriter, r *http.Request) {
+	base, status, etype, msg := p.upstreamBaseFor(r)
+	if status != 0 {
+		writeError(w, status, etype, msg)
+		return
+	}
+	p.forward(w, r, base+"/metrics", nil, "", []string{"Content-Length"}, p.writeLocalMetrics)
 }
 
 // forward — the ONLY place an upstream request is built (C12.4):
 // URL from config, client Host/path/query/hop-by-hop and client Authorization
 // never forwarded, upstream key injected, body verbatim (cache_salt intact, C12.3),
 // response streamed unbuffered (C12.1), response headers passed through
-// including X-Request-Id (C4.1/C12.3).
-func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string, body []byte, telemetryModel string) {
+// including X-Request-Id (C4.1/C12.3). stripHeaders drops listed response
+// headers; appendAfter writes extra bytes AFTER the upstream body (used by
+// /metrics to append the router's swap-state series).
+func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string, body []byte, telemetryModel string, stripHeaders []string, appendAfter func(http.ResponseWriter)) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(p.cfg.Proxy.RequestTimeout)*time.Second)
 	defer cancel()
 
@@ -367,8 +462,12 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string
 	}
 	defer resp.Body.Close()
 
+	strip := map[string]bool{}
+	for _, h := range stripHeaders {
+		strip[strings.ToLower(h)] = true
+	}
 	for k, vals := range resp.Header {
-		if isHopByHop(k) {
+		if isHopByHop(k) || strip[strings.ToLower(k)] {
 			continue
 		}
 		for _, v := range vals {
@@ -380,6 +479,9 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string
 	fw := &flushingWriter{w: w}
 	if _, err := io.Copy(fw, resp.Body); err != nil && ctx.Err() == nil {
 		log.Printf("upstream %s: copy: %v", targetURL, err)
+	}
+	if appendAfter != nil {
+		appendAfter(w)
 	}
 
 	if telemetryModel != "" && resp.StatusCode < 300 {
@@ -468,8 +570,8 @@ func (p *Proxy) handleBilling(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
-		"user": user,
-		"note": "internal telemetry only — never billed (portal settles on vLLM usage)",
+		"user":  user,
+		"note":  "internal telemetry only — never billed (portal settles on vLLM usage)",
 		"usage": out,
 	})
 }
@@ -484,6 +586,20 @@ func writeError(w http.ResponseWriter, status int, typ, msg string) {
 }
 
 func (p *Proxy) Close() {
+	p.closed.Store(true)
+	// Kill every router-started session (process-group TERM→KILL): a router
+	// restart must never orphan a vLLM child holding a pool port + VRAM.
+	p.swapMu.Lock()
+	kids := make(map[string]*exec.Cmd, len(p.children))
+	for k, c := range p.children {
+		kids[k] = c
+	}
+	p.children = make(map[string]*exec.Cmd)
+	p.swapMu.Unlock()
+	for name, c := range kids {
+		log.Printf("shutdown: stopping router-managed session %q", name)
+		killTree(c, 10*time.Second)
+	}
 	if p.db != nil {
 		p.db.Close()
 	}

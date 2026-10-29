@@ -10,6 +10,14 @@
 # T9 proof after firing: from any OTHER LAN host, :8080 must time out / refuse —
 #   it must NOT return a 401. Verify with:
 #   curl -m 4 http://<ROUTER_HOST>:8080/v1/models   # expect timeout, not 401
+#
+# PITFALL (found 10-29, cost an hour): a port published by a DOCKER container
+# bypasses ufw INPUT rules entirely — docker DNATs in PREROUTING and its own
+# DOCKER-*/FORWARD ACCEPTs run before ufw's forward chains (ufw forward = 0 hits).
+# Symptom: ufw shows the right rules, yet any source reaches the port.
+# Fix: run such exporters in HOST network mode (no -p publish) so the listener
+# is a plain host socket subject to ufw INPUT. dcgm-exporter was re-created that
+# way (10-29). If you ever re-publish a container port, re-test T9 for it.
 set -euo pipefail
 
 PORTAL_IP="${1:?usage: sudo bash ufw-lockdown.sh <portal-host-ip>}"

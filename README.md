@@ -7,6 +7,10 @@ sits **behind** upstream-portal and in front of a single vLLM session on the H20
 **Status (2026-10-28):** v1 complete, verified 18/18 against the live vLLM
 (`tests/run-local-tests.sh`). The Python prototype is shelved — this is the backend.
 
+**Status (2026-10-29):** v2 swap scheduler built on branch `v2/swap-scheduler`,
+verified 49/49 in the local scenario battery (`tests/swap-local-test.sh` — fake
+upstreams, no GPU needed). Deploy to inferencehost is owner-timed (see below).
+
 ## Architecture
 
 ```
@@ -20,20 +24,89 @@ Two secrets, never in this repo:
 - `VLLM_API_KEY` — router → vLLM. Injected by the router; client `Authorization`
   headers are never forwarded (C12.4).
 
-The router never starts, stops, or warms models (C12.6): a cold model is answered
-instantly with `503 + Retry-After`. Model swaps are operator-driven
-(`llama-proxy/ops/switch-model.sh`).
+The router never starts, stops, or warms models **for the portal** (C12.6): a
+cold model is answered instantly with `503 + Retry-After`, and the portal never
+waits through a load. In **v1** that meant the router never touches model
+processes at all — swaps were operator-driven (`llama-proxy/ops/switch-model.sh`).
+In **v2** (branch `v2/swap-scheduler`) the router takes over that terminal-side
+chore: it can start a model on a pool port and stop the old session itself.
+Terminal-side automation is C12-compliant — the contract forbids the *portal*
+from warming/swapping, not the router from managing its own upstreams.
+
+## v2 — router-managed model swap (branch `v2/swap-scheduler`)
+
+Owner requirement (10-28): "just change the model being served in the harness
+and the swap happens in the background, like llama-swap did."
+
+**Triggers** (all terminal-side; the portal never calls these):
+- `POST /admin/swap` `{"model": "<served name>"}` — explicit control endpoint
+  (service-key guarded like every other route). `202` started, `200` already
+  ready, `409` swap in flight (single-flight), `429` per-model cooldown,
+  `400` model has no `cmd:`, `404` unknown model.
+- `POST /admin/swap/abort` — kill an in-flight load (operator override).
+- `GET /admin/swap` — full state: phase, model, pool port, desired, cooldowns,
+  router-managed sessions (base + pid), last error/duration.
+- config `proxy.desired` — model to have loaded at boot (optional).
+- **demand-load fallback** (`proxy.demand_load: true`): the first cold request
+  for a model the router *can* start kicks off the load in the background.
+  That request itself still gets the fast `503 + Retry-After` (C12.6 intact).
+
+**Swap procedure** (single-GPU sequenced, one load at a time, per-model
+cooldown after failure — a flapping name or broken checkpoint cannot loop):
+
+```
+start new on a pool port (5800-6100, 127.0.0.1) → health-poll (check endpoint
++ served name in /v1/models, `health_timeout`) → routing flip → stop old
+session → done.
+```
+
+Stopping the old session: router-managed pool sessions are killed directly
+(process-group TERM→grace→KILL, same standard as `cutover-vllm.sh`);
+operator-started sessions (static upstream) are stopped via `proxy.stop_cmd`
+(`{port}` template, e.g. `bash ops/stop-vllm.sh {port}` from the sibling repo).
+If the old session cannot be stopped, the swap **rolls back** (new child killed,
+port released, cooldown set) rather than leave two models fighting for VRAM.
+
+**Visibility:** `/metrics` = upstream vLLM series + router swap-state series
+(`llama_proxy_desired_model`, `llama_proxy_swap_phase`, `llama_proxy_swap_port`,
+`llama_proxy_swap_started_timestamp_seconds`, `llama_proxy_swap_last_duration_seconds`,
+`llama_proxy_swap_last_error`). ETA is derivable from start timestamp +
+`health_timeout`; a second GPU makes the architecture zero-downtime (one model
+per GPU/port, instant flip) — the pool already anticipates it.
+
+**Config (v2 fields)** — see the shared `config.yaml` (sibling repo):
+`demand_load`, `swap_cooldown`, `stop_cmd`, `stop_timeout` under `proxy:`;
+`cmd:` per model (`{port}` placeholder; children inherit the router's env, so
+`VLLM_API_KEY` reaches the serve script). Models keep their `upstream:` entry —
+the router fronts a running session there and can also start the model on a
+pool port. **A router restart never orphans a vLLM child** (process-group kill
+on shutdown).
+
+**Verified (10-29, `tests/swap-local-test.sh`, 49/49 local):** demand-load
+fallback with fast 503, background sequenced swap, stop_cmd at the operator
+session vs direct kill of router-owned sessions, single-flight 409, cooldown
+429, failed-load rollback + error recording, abort, /metrics combined stream,
+graceful-shutdown child kill, and the full v1 contract regression (streaming,
+usage, X-Request-Id, cache_salt, allowlist).
+
+**Deploy (owner-timed):** build from this branch → `deploy/install-router.sh`
+on inferencehost (config now carries the v2 fields; v1 ignored them, so the shared
+config is safe either way) → `ops/stop-vllm.sh` must be in
+`/opt/llama-proxy/ops/` → re-run `deploy/verify-remote.sh` + the real swap test
+(`swap-test-procedure-2026-10-28.md`).
 
 ## Layout
 
 | File | Role |
 |---|---|
-| `main.go` | entrypoint: config, key fail-fast, listen, graceful shutdown |
+| `main.go` | entrypoint: config, key fail-fast, boot-time `desired` swap, listen, graceful shutdown |
 | `config.go` | YAML loader + env overrides (`LLAMA_PROXY_LISTEN`, `VLLM_UPSTREAM_BASE`) |
-| `portpool.go` | 5800-6100 lazy-start pool with release (v2 seam) |
+| `portpool.go` | 5800-6100 lazy-start pool with idempotent release |
 | `proxy.go` | auth, route allowlist, forwarding, unbuffered SSE relay, model polling |
+| `swap.go` | **v2**: background-load scheduler, `/admin/swap` control, swap-state /metrics |
 | `telemetry.go` | SQLite usage table — telemetry only, never billed (C12.2) |
-| `tests/run-local-tests.sh` | 18-test C12 acceptance battery |
+| `tests/run-local-tests.sh` | 18-test C12 acceptance battery (vs a live upstream) |
+| `tests/swap-local-test.sh` | **v2** 49-check scenario battery (fully local, fake vLLMs: `tests/fake_upstream.py`) |
 
 ## Build
 

@@ -14,7 +14,7 @@ install -m 755 "$BIN_SRC" "$DIR/llama-proxy"
 [ -f config.yaml ] || { echo "ERROR: config.yaml not next to this script"; exit 1; }
 install -m 644 config.yaml "$DIR/config.yaml"
 # vLLM session scripts from the sibling repo (must be scp'd into ops/ too)
-for f in serve-qwen38-27b.sh serve-nemotron35-30b.sh switch-model.sh; do
+for f in serve-qwen38-27b.sh serve-nemotron35-30b.sh serve-nemotron35-super.sh switch-model.sh stop-vllm.sh; do
   [ -f "ops/$f" ] && install -m 755 "ops/$f" "$DIR/ops/$f"
 done
 
@@ -31,7 +31,15 @@ fi
 
 install -m 644 llama-proxy.service /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now llama-proxy
+# NOTE: `enable --now` is a no-op on an already-active unit (the 10-29 v2 deploy
+# found the old binary still running after install) — restart explicitly so
+# upgrades actually take effect.
+systemctl enable llama-proxy
+if systemctl is-active -q llama-proxy; then
+  systemctl restart llama-proxy
+else
+  systemctl start llama-proxy
+fi
 sleep 1
 systemctl --no-pager --full status llama-proxy | head -12
 echo "=== smoke test ==="

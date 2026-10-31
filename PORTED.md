@@ -1,0 +1,41 @@
+# Ported third-party code
+
+llama-proxy-go contains code ported from **[llama-swap](https://github.com/mostlygeek/llama-swap)**
+(Benson Wong), used under the **MIT License**. Ported at upstream commit
+`c803e04` on 2026-10-31 (panel workstream, S0 of
+`~/Hermes Documents/LLAMA-PROXY-PANEL-BUILD-PLAN-20261031.md`).
+
+## Files
+
+| File here | File upstream (llama-swap @ c803e04) | Changes |
+|---|---|---|
+| `internal/event/event.go` | `internal/event/event.go` | import path only (none — stdlib-only package); original Roman Atachiants copyright header preserved |
+| `internal/event/default.go` | `internal/event/default.go` | as above |
+| `internal/event/event_test.go` | `internal/event/event_test.go` | testify assertions → stdlib helpers (`assertEq`/`assertPanics`/`assertNoError`) to keep llama-proxy's zero-extra-dependency policy |
+| `internal/event/default_test.go` | `internal/event/default_test.go` | one testify assertion → stdlib |
+| `internal/event/README.md` | `internal/event/README.md` | verbatim |
+| `internal/logmon/logging.go` | `internal/logmon/logging.go` | import path (`…/llama-swap/internal/event` → `llama-proxy-go/internal/event`) |
+| `internal/logmon/group.go` | `internal/logmon/group.go` | verbatim |
+| `internal/logmon/logging_test.go` | `internal/logmon/logging_test.go` | verbatim |
+| `internal/logmon/group_test.go` | `internal/logmon/group_test.go` | verbatim |
+
+No new dependencies were added: `go.mod` remains `gopkg.in/yaml.v3` +
+`github.com/mattn/go-sqlite3`.
+
+## MIT License (llama-swap)
+
+```
+MIT License
+
+Copyright (c) 2024 Benson Wong
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+The `internal/event/` files additionally carry the original copyright notice
+of their first authors (Roman Atachiants and contributors), preserved per the
+MIT terms.

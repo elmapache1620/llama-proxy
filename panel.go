@@ -1,0 +1,85 @@
+package main
+
+import (
+	"io"
+	"log"
+	"sort"
+	"strings"
+
+	"llama-proxy-go/internal/event"
+	"llama-proxy-go/internal/logmon"
+)
+
+// ── Panel bus (S2): state snapshots on the event bus ─────────────────────────
+// Design choice (vs llama-swap's fine-grained envelopes): the panel speaks a
+// SINGLE event type — a full state snapshot. Snapshots are idempotent, so a
+// slow or dead SSE connection may drop events without losing state (the next
+// snapshot re-syncs it). The UI bootstraps from the first frame and never
+// merges deltas. Backpressure is safe by construction: the per-connection
+// outbound send is non-blocking, so a stuck client can never stall the
+// (backpressuring) bus publisher.
+
+const evTypeState = uint32(0x0101)
+
+// stateEvent carries a pre-serialized /admin/state document.
+type stateEvent struct {
+	payload []byte
+}
+
+func (stateEvent) Type() uint32 { return evTypeState }
+
+// emitState — publish a fresh snapshot to the SSE bus. Called on readiness
+// changes and swap transitions. No-op (harmless) with no subscribers.
+// NEVER call while holding p.mu or p.swapMu (stateJSON takes both).
+func (p *Proxy) emitState() {
+	data, err := p.stateJSON()
+	if err != nil {
+		log.Printf("panel: state snapshot failed: %v", err)
+		return
+	}
+	event.Publish(p.bus, stateEvent{payload: data})
+}
+
+// ── Log rings (S2): "proxy" ring + one per model with a router-started child ─
+
+// logMonitor — resolve a named log stream ("proxy" or a model key).
+func (p *Proxy) logMonitor(name string) (*logmon.Monitor, bool) {
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
+	m, ok := p.logs[name]
+	return m, ok
+}
+
+// logRingFor — (re)create the per-model log ring with the new child's log
+// file as its stdout (one Write → file + ring + SSE subscribers). Any
+// previous ring for the model is replaced: the old child is gone (single-
+// flight swap) and its file handle is closed. The replaced monitor's
+// broadcast goroutine runs until process exit — one per model reload,
+// KB-scale; upstream logmon has no Close, accepted.
+func (p *Proxy) logRingFor(model string, out io.Writer) *logmon.Monitor {
+	m := logmon.NewWriter(out)
+	p.logMu.Lock()
+	p.logs[model] = m
+	p.logMu.Unlock()
+	return m
+}
+
+// proxyLog — the router's own std-log ring (main.go points log.SetOutput at
+// it; its stdout is os.Stderr, so the journal keeps everything).
+func (p *Proxy) proxyLog() *logmon.Monitor {
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
+	return p.logs["proxy"]
+}
+
+// logStreamNames — for 404 messages.
+func (p *Proxy) logStreamNames() string {
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
+	names := make([]string, 0, len(p.logs))
+	for n := range p.logs {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return strings.Join(names, ", ")
+}

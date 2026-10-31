@@ -12,12 +12,16 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"llama-proxy-go/internal/event"
+	"llama-proxy-go/internal/logmon"
 
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -43,6 +47,11 @@ type Proxy struct {
 	pool        *PortPool
 	startTime   time.Time
 
+	// ── panel (S2): SSE event bus + log rings ──
+	bus   *event.Dispatcher
+	logMu sync.Mutex
+	logs  map[string]*logmon.Monitor
+
 	mu     sync.RWMutex
 	loaded map[string]map[string]bool // upstream base → model names currently loaded there
 	// deadBases — bases the router just STOPPED: polling a dying process can
@@ -67,6 +76,10 @@ func NewProxy(cfg Config, serviceKey, upstreamKey, adminKey string) (*Proxy, err
 	if err != nil {
 		return nil, fmt.Errorf("telemetry db: %w", err)
 	}
+	// "proxy" ring: the router's own std log. Its stdout is os.Stderr so the
+	// journal (systemd) keeps everything; main.go points log.SetOutput at it.
+	proxyRing := logmon.NewWriter(os.Stderr)
+
 	p := &Proxy{
 		cfg:         cfg,
 		serviceKey:  serviceKey,
@@ -78,6 +91,8 @@ func NewProxy(cfg Config, serviceKey, upstreamKey, adminKey string) (*Proxy, err
 		db:        db,
 		pool:      NewPortPool(cfg.Proxy.StartPort, cfg.Proxy.MaxPorts),
 		startTime: time.Now(),
+		bus:       event.NewDispatcher(),
+		logs:      map[string]*logmon.Monitor{"proxy": proxyRing},
 		loaded:    make(map[string]map[string]bool),
 		deadBases: make(map[string]time.Time),
 		dynamic:   make(map[string]string),
@@ -115,6 +130,7 @@ func (p *Proxy) refreshModels(ctx context.Context) {
 		bases[b] = true
 	}
 	p.swapMu.Unlock()
+	anyChanged := false
 	for base := range bases {
 		cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		req, err := http.NewRequestWithContext(cctx, http.MethodGet, base+"/v1/models", nil)
@@ -147,11 +163,32 @@ func (p *Proxy) refreshModels(ctx context.Context) {
 			set[d.ID] = true
 		}
 		p.mu.Lock()
+		changed := !loadedSetEqual(p.loaded[base], set)
 		p.loaded[base] = set
 		delete(p.deadBases, base) // base answered fresh — it is (back) alive
 		p.mu.Unlock()
 		log.Printf("models poll %s: loaded %v", base, setKeys(set))
+		if changed {
+			anyChanged = true
+		}
 	}
+	// S2: readiness flip → snapshot on the panel bus (no-ops without subscribers).
+	if anyChanged {
+		p.emitState()
+	}
+}
+
+// loadedSetEqual — two "model loaded here" sets (all-true maps).
+func loadedSetEqual(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if a[k] != b[k] {
+			return false
+		}
+	}
+	return true
 }
 
 func setKeys(m map[string]bool) []string {
@@ -380,9 +417,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.handleSwapAbort(w)
 		case path == "/admin/state" && r.Method == http.MethodGet:
 			p.handleState(w)
+		case path == "/admin/events" && r.Method == http.MethodGet:
+			p.handleEvents(w, r) // S2: SSE state snapshots
+		case path == "/admin/logs" && r.Method == http.MethodGet:
+			p.handleLogs(w, r) // S2: SSE log streams
 		default:
 			writeError(w, http.StatusNotFound, "not_found",
-				"route not allowed: /admin/swap (GET/POST), /admin/swap/abort (POST), /admin/state (GET)")
+				"route not allowed: /admin/swap (GET/POST), /admin/swap/abort (POST), /admin/state (GET), /admin/events (GET,SSE), /admin/logs (GET,SSE)")
 		}
 		return
 	}
@@ -592,9 +633,21 @@ type stateModel struct {
 }
 
 // handleState — GET /admin/state (admin key): the one rich snapshot the panel
-// bootstraps from. Composes the existing swapSnapshot() + readiness poll data
-// + port pool; no new state is introduced.
+// bootstraps from (panel, S1). Also the SSE snapshot payload (S2) via stateJSON.
 func (p *Proxy) handleState(w http.ResponseWriter) {
+	data, err := p.stateJSON()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "state snapshot failed")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(data)
+}
+
+// stateJSON — the /admin/state document: composes the existing swapSnapshot()
+// + readiness poll data + port pool; no new state is introduced. Safe to call
+// from any goroutine (takes p.mu/p.swapMu itself, briefly).
+func (p *Proxy) stateJSON() ([]byte, error) {
 	info, desired, dyn, cool, pid := p.swapSnapshot()
 
 	models := make([]stateModel, 0, len(p.cfg.Models))
@@ -619,8 +672,7 @@ func (p *Proxy) handleState(w http.ResponseWriter) {
 	}
 
 	inUse := p.pool.InUse()
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
+	doc := map[string]any{
 		"models": models,
 		"swap": map[string]any{
 			"phase":                 string(info.Phase),
@@ -632,10 +684,10 @@ func (p *Proxy) handleState(w http.ResponseWriter) {
 			"last_finished_at":      info.LastFinishedAt,
 			"last_duration_seconds": info.LastDuration,
 		},
-		"desired":       desired,
-		"demand_load":   p.cfg.Proxy.DemandLoad,
-		"paused":        false, // S3: pause/resume
-		"cooldowns":     cool,
+		"desired":          desired,
+		"demand_load":      p.cfg.Proxy.DemandLoad,
+		"paused":           false, // S3: pause/resume
+		"cooldowns":        cool,
 		"router_upstreams": dyn,
 		"pool": map[string]any{
 			"start":  p.cfg.Proxy.StartPort,
@@ -645,7 +697,8 @@ func (p *Proxy) handleState(w http.ResponseWriter) {
 		},
 		"uptime_s": int(time.Since(p.startTime).Seconds()),
 		"version":  version,
-	})
+	}
+	return json.Marshal(doc)
 }
 
 // handleModels — T1: every served name, with max_model_len, plus readiness.
@@ -741,6 +794,9 @@ func (p *Proxy) Close() {
 	for name, c := range kids {
 		log.Printf("shutdown: stopping router-managed session %q", name)
 		killTree(c, 10*time.Second)
+	}
+	if p.bus != nil {
+		p.bus.Close()
 	}
 	if p.db != nil {
 		p.db.Close()

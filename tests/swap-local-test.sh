@@ -205,6 +205,29 @@ u=d["pool"]["in_use"]; mb=[m for m in d["models"] if m["key"]=="model-b"][0]
 print("OK" if u==[15900] and mb["pool_port"]==15900 and mb["base_kind"]=="pool" and mb["ready"] else "BAD in_use=%s mb=%s" % (u,mb))')"
 check "S1-06 pool in_use + model-b pool_port/base_kind" "OK" "$POOLCHECK"
 
+# ── S2: SSE event bus + log streams (panel) ─────────────────────────────────
+EV="$(timeout 3 curl -s -N -H "$ADMIN" "$ROUTER/admin/events" | head -c 4000)"
+check "S2-01 events: SSE state frame"       "event: state" "$EV"
+check "S2-01b events: bootstrap has models" '"models"'     "$EV"
+check "S2-02 events 401 no key"       "401" "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$ROUTER/admin/events")"
+check "S2-02b events 401 service key" "401" "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 -H "$KEY" "$ROUTER/admin/events")"
+# Live: a failing model-c load (safe — it never becomes ready, so it cannot
+# evict model-b) must publish a "loading" snapshot, then the failure → idle.
+(timeout 8 curl -s -N -H "$ADMIN" "$ROUTER/admin/events" > "$T/ev-live.txt" 2>/dev/null) &
+EV_PID=$!
+sleep 0.5
+curl -s -o /dev/null -X POST -H "$ADMIN" -H 'Content-Type: application/json' -d '{"model":"model-c"}' "$ROUTER/admin/swap"
+wait "$EV_PID"
+check "S2-03 live swap event: loading"  '"phase":"loading"'      "$(cat "$T/ev-live.txt")"
+check "S2-03b live swap event: failure" '"last_model":"model-c"' "$(cat "$T/ev-live.txt")"
+LOGP="$(timeout 2 curl -s -N -H "$ADMIN" "$ROUTER/admin/logs?stream=proxy" | head -c 4000)"
+check "S2-04 proxy log backlog" "listening on" "$LOGP"
+LOGM="$(timeout 2 curl -s -N -H "$ADMIN" "$ROUTER/admin/logs?stream=model-b" | head -c 4000)"
+check "S2-05 model-b log backlog" "fake-upstream: model-b ready" "$LOGM"
+check "S2-06 unknown log stream 404" "404" "$(curl -s -o /dev/null -w '%{http_code}' -H "$ADMIN" "$ROUTER/admin/logs?stream=nope")"
+LOGLIVE="$(timeout 3 curl -s -N -H "$ADMIN" "$ROUTER/admin/logs?stream=proxy&no_history=1" | head -c 4000)"
+check "S2-07 live proxy log (no_history)" "models poll" "$LOGLIVE"
+
 # ── V2-11/12: error paths ───────────────────────────────────────────────────
 check "V2-11 no-cmd model → 400"  "400" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$ADMIN" -H 'Content-Type: application/json' -d '{"model":"model-e"}' "$ROUTER/admin/swap")"
 check "V2-12 unknown model → 404" "404" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$ADMIN" -H 'Content-Type: application/json' -d '{"model":"model-x"}' "$ROUTER/admin/swap")"

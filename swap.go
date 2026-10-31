@@ -119,6 +119,7 @@ func (p *Proxy) RequestSwap(model string) (int, string) {
 	p.swap = SwapInfo{Phase: phaseLoading, Model: model, StartedAt: time.Now()}
 	p.swapMu.Unlock()
 	log.Printf("swap: desired=%q → starting background load (single-flight)", model)
+	p.emitState() // S2: panel sees the load start (lock is released above)
 	go p.runSwap(model, m)
 	return http.StatusAccepted, "background swap started"
 }
@@ -183,7 +184,11 @@ func (p *Proxy) runSwap(model string, m ModelConfig) {
 	if err != nil {
 		lf = os.Stderr
 	}
-	c.Stdout, c.Stderr = lf, lf
+	// S2: child stdout/stderr → log file AND the per-model ring (panel log
+	// stream) in one Write. The ring is (re)created per child: the previous
+	// one, if any, wraps a closed file handle.
+	c.Stdout = p.logRingFor(model, lf)
+	c.Stderr = c.Stdout
 	if err := c.Start(); err != nil {
 		lf.Close()
 		p.pool.Release(port)
@@ -241,11 +246,13 @@ func (p *Proxy) runSwap(model string, m ModelConfig) {
 
 	log.Printf("swap: %q ready on :%d after %s — flipping routing", model, port, time.Since(started).Round(time.Second))
 	p.setDynamic(model, base)
+	p.emitState() // S2: routing flipped — the panel's snapshot is stale now
 
 	// Stop the old session (single-GPU sequenced swap). Router-owned pool
 	// sessions are killed directly; operator sessions need stop_cmd.
 	if oldBase, oldModel := p.conflictingBase(model, base); oldBase != "" {
 		p.setPhase(phaseStoppingOld)
+		p.emitState() // S2: panel shows stopping_old (VRAM release in progress)
 		log.Printf("swap: stopping old model %q on %s to free VRAM", oldModel, oldBase)
 		if ok, err := p.stopOldSession(oldModel, oldBase); !ok {
 			log.Printf("swap: could not stop old session (%s) — ROLLING BACK", err)
@@ -435,9 +442,9 @@ func (p *Proxy) dropChild(model string) {
 }
 
 // finishSwap — terminal state for a swap attempt. onFail sets cooldown.
+// S2: emits a panel snapshot AFTER releasing the lock (stateJSON takes it).
 func (p *Proxy) finishSwap(err string, onFail bool) {
 	p.swapMu.Lock()
-	defer p.swapMu.Unlock()
 	model := p.swap.Model
 	p.swap.LastModel = model
 	p.swap.Phase = phaseIdle
@@ -454,6 +461,8 @@ func (p *Proxy) finishSwap(err string, onFail bool) {
 		p.cooldown[model] = until
 		log.Printf("swap: %q failed — cooldown until %s (%s)", model, until.Format(time.RFC3339), err)
 	}
+	p.swapMu.Unlock()
+	p.emitState()
 }
 
 func (p *Proxy) failSwap(model, err string) {

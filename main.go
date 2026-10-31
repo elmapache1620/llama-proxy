@@ -76,6 +76,10 @@ func main() {
 	}
 	defer p.Close()
 
+	// S2: router std log → "proxy" log ring (panel /admin/logs?stream=proxy).
+	// The ring's stdout is os.Stderr, so the systemd journal keeps everything.
+	log.SetOutput(p.proxyLog())
+
 	// v2: boot-time desired model (config `proxy.desired`) — background swap
 	// if it isn't already loaded; no-op otherwise.
 	if cfg.Proxy.Desired != "" {

@@ -19,6 +19,11 @@ type ProxyConfig struct {
 	RequestTimeout int    `yaml:"request_timeout"` // seconds, wall-clock cap per request (C9.3)
 	ServiceKeyEnv  string `yaml:"service_key_env"`
 	UpstreamKeyEnv string `yaml:"upstream_key_env"`
+	// AdminKeyEnv (panel, S1): env name of the ADMIN key. It opens /admin/*
+	// (admin-key-only routes) and ALSO authenticates inference/state routes
+	// (owner's direct access, no portal). Empty env at boot = /admin/* disabled
+	// (404) so a deploy without the key keeps working.
+	AdminKeyEnv string `yaml:"admin_key_env"`
 	DBPath         string `yaml:"db_path"`
 	RetryAfter     int    `yaml:"retry_after"`     // seconds, sent with 503 model_not_loaded (C12.6)
 	ModelsInterval int    `yaml:"models_interval"` // seconds, upstream /v1/models poll
@@ -79,6 +84,9 @@ func loadConfig(path string) (Config, error) {
 	}
 	if cfg.Proxy.UpstreamKeyEnv == "" {
 		cfg.Proxy.UpstreamKeyEnv = "VLLM_API_KEY"
+	}
+	if cfg.Proxy.AdminKeyEnv == "" {
+		cfg.Proxy.AdminKeyEnv = "LLAMA_PROXY_ADMIN_KEY"
 	}
 	if cfg.Proxy.DBPath == "" {
 		cfg.Proxy.DBPath = "llama_proxy.db"

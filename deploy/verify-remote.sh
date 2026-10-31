@@ -26,5 +26,15 @@ check "T3 usage"   yes "$(grep -q '"prompt_tokens"' /tmp/verify-stream.txt && ec
 check "T3 DONE"    yes "$(grep -q 'data: \[DONE\]' /tmp/verify-stream.txt && echo yes)"
 check "served name" yes "$(grep -q '"model":"qwen3.8-27b"' /tmp/verify-stream.txt && echo yes)"
 
+# ── S1: dual-key admin (optional — ADMINKEY provisioned at S3 deploy) ───────
+if [ -n "${ADMINKEY:-}" ]; then
+  AUTHA="Authorization: Bearer $ADMINKEY"
+  check "S1 state 200 admin key"   200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/admin/state)"
+  check "S1 state 401 service key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ***" $ROUTER/admin/state)"
+  check "S1 models 200 admin key"  200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/v1/models)"
+else
+  echo "      (ADMINKEY not set — S1 dual-key checks skipped)"
+fi
+
 echo "=== $pass pass, $fail fail ==="
 [ $fail -eq 0 ]

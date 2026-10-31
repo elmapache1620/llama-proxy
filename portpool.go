@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"sort"
 	"sync"
 )
 
@@ -57,4 +58,17 @@ func (p *PortPool) Release(port int) {
 	}
 	delete(p.held, port)
 	p.free = append(p.free, port)
+}
+
+// InUse — sorted list of ports currently out (GET /admin/state, panel S1).
+// Never nil so JSON renders [] instead of null.
+func (p *PortPool) InUse() []int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]int, 0, len(p.held))
+	for port := range p.held {
+		out = append(out, port)
+	}
+	sort.Ints(out)
+	return out
 }

@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -35,9 +37,11 @@ type Proxy struct {
 	cfg         Config
 	serviceKey  string
 	upstreamKey string
+	adminKey    string // panel (S1): empty = /admin/* disabled (404)
 	client      *http.Client
 	db          *sql.DB
 	pool        *PortPool
+	startTime   time.Time
 
 	mu     sync.RWMutex
 	loaded map[string]map[string]bool // upstream base → model names currently loaded there
@@ -58,7 +62,7 @@ type Proxy struct {
 	closed   atomic.Bool          // set on shutdown; runSwap bails and cleans up
 }
 
-func NewProxy(cfg Config, serviceKey, upstreamKey string) (*Proxy, error) {
+func NewProxy(cfg Config, serviceKey, upstreamKey, adminKey string) (*Proxy, error) {
 	db, err := openTelemetry(cfg.Proxy.DBPath)
 	if err != nil {
 		return nil, fmt.Errorf("telemetry db: %w", err)
@@ -67,11 +71,13 @@ func NewProxy(cfg Config, serviceKey, upstreamKey string) (*Proxy, error) {
 		cfg:         cfg,
 		serviceKey:  serviceKey,
 		upstreamKey: upstreamKey,
+		adminKey:    adminKey,
 		// No global client timeout: per-request context governs (C9.3) and
 		// client disconnect cancels the upstream request (C12.7).
 		client:    &http.Client{},
 		db:        db,
 		pool:      NewPortPool(cfg.Proxy.StartPort, cfg.Proxy.MaxPorts),
+		startTime: time.Now(),
 		loaded:    make(map[string]map[string]bool),
 		deadBases: make(map[string]time.Time),
 		dynamic:   make(map[string]string),
@@ -292,18 +298,63 @@ func (p *Proxy) firstReadyUpstream() (string, bool) {
 	return "", false
 }
 
-// ── auth: one service key, required on EVERY route (portal, 2026-10-25) ─────
+// ── auth (panel, S1): two keys ───────────────────────────────────────────────
+//  - SERVICE key (portal, C12): required as before on the inference/state
+//    routes. The portal never sees the admin key.
+//  - ADMIN key (owner, A2): opens /admin/* (admin-key ONLY — the service key
+//    does not open the panel) and ALSO authenticates inference/state routes,
+//    which is the owner's key for using the router directly without the portal.
+//  - Admin key unset at boot: every /admin/* route answers 404 (panel
+//    disabled) and the service key remains the only accepted key.
 
-func (p *Proxy) checkServiceKey(w http.ResponseWriter, r *http.Request) bool {
+const bearerPrefix = "Bearer "
+
+func bearerToken(r *http.Request) (string, bool) {
 	h := r.Header.Get("Authorization")
-	const prefix = "Bearer "
-	if len(h) <= len(prefix) || !strings.EqualFold(h[:len(prefix)], prefix) {
+	if len(h) <= len(bearerPrefix) || !strings.EqualFold(h[:len(bearerPrefix)], bearerPrefix) {
+		return "", false
+	}
+	return h[len(bearerPrefix):], true
+}
+
+// telemetryUser — fingerprint of the key that authenticated THIS request
+// (rotations stay distinguishable, the key itself never reaches the DB).
+func (p *Proxy) telemetryUser(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:4])
+}
+
+// authCheck — inference/state routes: service key OR admin key.
+// Returns (ok, telemetry user label).
+func (p *Proxy) authCheck(w http.ResponseWriter, r *http.Request) (bool, string) {
+	tok, ok := bearerToken(r)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "authentication_error",
-			"missing or malformed Authorization header — service key required on every route")
+			"missing or malformed Authorization header — service or admin key required")
+		return false, ""
+	}
+	if subtle.ConstantTimeCompare([]byte(tok), []byte(p.serviceKey)) == 1 {
+		return true, "portal-" + p.telemetryUser(p.serviceKey)
+	}
+	if p.adminKey != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(p.adminKey)) == 1 {
+		return true, "admin-" + p.telemetryUser(p.adminKey)
+	}
+	writeError(w, http.StatusUnauthorized, "authentication_error", "invalid key")
+	return false, ""
+}
+
+// adminCheck — /admin/* routes: ADMIN key only. 404 (not 401) when the admin
+// key is unset: the panel simply does not exist yet on this deployment.
+func (p *Proxy) adminCheck(w http.ResponseWriter, r *http.Request) bool {
+	if p.adminKey == "" {
+		writeError(w, http.StatusNotFound, "not_found",
+			"admin panel disabled (admin key not configured)")
 		return false
 	}
-	if subtle.ConstantTimeCompare([]byte(h[len(prefix):]), []byte(p.serviceKey)) != 1 {
-		writeError(w, http.StatusUnauthorized, "authentication_error", "invalid service key")
+	tok, ok := bearerToken(r)
+	if !ok || subtle.ConstantTimeCompare([]byte(tok), []byte(p.adminKey)) != 1 {
+		writeError(w, http.StatusUnauthorized, "authentication_error",
+			"admin key required on /admin/* routes")
 		return false
 	}
 	return true
@@ -312,15 +363,40 @@ func (p *Proxy) checkServiceKey(w http.ResponseWriter, r *http.Request) bool {
 // ── routing (C12.4: exact allowlist; upstream URL built from config) ────────
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !p.checkServiceKey(w, r) {
+	path := r.URL.Path
+
+	// Panel (S1): /admin/* — ADMIN key only (the service key does NOT open
+	// these; A2). Includes the pre-existing /admin/swap* control endpoints.
+	if strings.HasPrefix(path, "/admin/") {
+		if !p.adminCheck(w, r) {
+			return
+		}
+		switch {
+		case path == "/admin/swap" && r.Method == http.MethodGet:
+			p.handleSwapState(w)
+		case path == "/admin/swap" && r.Method == http.MethodPost:
+			p.handleSwapSet(w, r)
+		case path == "/admin/swap/abort" && r.Method == http.MethodPost:
+			p.handleSwapAbort(w)
+		case path == "/admin/state" && r.Method == http.MethodGet:
+			p.handleState(w)
+		default:
+			writeError(w, http.StatusNotFound, "not_found",
+				"route not allowed: /admin/swap (GET/POST), /admin/swap/abort (POST), /admin/state (GET)")
+		}
 		return
 	}
-	path := r.URL.Path
+
+	// Inference/state routes — service key (portal) OR admin key (owner).
+	ok, user := p.authCheck(w, r)
+	if !ok {
+		return
+	}
 	switch {
 	case path == "/v1/chat/completions" && r.Method == http.MethodPost:
-		p.forwardModelRoute(w, r, "/v1/chat/completions")
+		p.forwardModelRoute(w, r, "/v1/chat/completions", user)
 	case path == "/tokenize" && r.Method == http.MethodPost:
-		p.forwardModelRoute(w, r, "/tokenize")
+		p.forwardModelRoute(w, r, "/tokenize", user)
 	case path == "/v1/models" && r.Method == http.MethodGet:
 		p.handleModels(w)
 	case path == "/v1/billing/usage" && r.Method == http.MethodGet:
@@ -329,21 +405,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.forwardMetricsRoute(w, r)
 	case path == "/health" && r.Method == http.MethodGet:
 		p.forwardUpstreamRoute(w, r, "/health")
-	// v2 swap control (terminal-side; the portal never calls these — C12)
-	case path == "/admin/swap" && r.Method == http.MethodGet:
-		p.handleSwapState(w)
-	case path == "/admin/swap" && r.Method == http.MethodPost:
-		p.handleSwapSet(w, r)
-	case path == "/admin/swap/abort" && r.Method == http.MethodPost:
-		p.handleSwapAbort(w)
 	default:
 		writeError(w, http.StatusNotFound, "not_found",
-			"route not allowed (C12.4): /v1/chat/completions, /v1/models, /v1/billing/usage, /tokenize, /metrics, /health, /admin/swap (GET/POST), /admin/swap/abort (POST)")
+			"route not allowed (C12.4): /v1/chat/completions, /v1/models, /v1/billing/usage, /tokenize, /metrics, /health, /admin/* (admin key)")
 	}
 }
 
-// forwardModelRoute — POST routes whose body carries the model (chat, tokenize).
-func (p *Proxy) forwardModelRoute(w http.ResponseWriter, r *http.Request, targetPath string) {
+// forwardModelRoute — POST routes whose body carries the model (chat,
+// tokenize). telemetryUser = fingerprint of the key that authenticated.
+func (p *Proxy) forwardModelRoute(w http.ResponseWriter, r *http.Request, targetPath, telemetryUser string) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, p.cfg.Proxy.MaxBodyBytes))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "unreadable or oversized request body")
@@ -374,7 +444,7 @@ func (p *Proxy) forwardModelRoute(w http.ResponseWriter, r *http.Request, target
 	}
 	// Translate the served name to the name the upstream currently accepts (C5.1).
 	body = p.rewriteModelField(body, canonical)
-	p.forward(w, r, p.effectiveBase(canonical)+targetPath, body, canonical, nil, nil)
+	p.forward(w, r, p.effectiveBase(canonical)+targetPath, body, canonical, telemetryUser, nil, nil)
 }
 
 // upstreamBaseFor — target for GET passthroughs: ?model='s effective upstream
@@ -409,7 +479,7 @@ func (p *Proxy) forwardUpstreamRoute(w http.ResponseWriter, r *http.Request, tar
 		writeError(w, status, etype, msg)
 		return
 	}
-	p.forward(w, r, base+targetPath, nil, "", nil, nil)
+	p.forward(w, r, base+targetPath, nil, "", "", nil, nil)
 }
 
 // forwardMetricsRoute — /metrics: upstream vLLM series + the router's own
@@ -421,7 +491,7 @@ func (p *Proxy) forwardMetricsRoute(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, etype, msg)
 		return
 	}
-	p.forward(w, r, base+"/metrics", nil, "", []string{"Content-Length"}, p.writeLocalMetrics)
+	p.forward(w, r, base+"/metrics", nil, "", "", []string{"Content-Length"}, p.writeLocalMetrics)
 }
 
 // forward — the ONLY place an upstream request is built (C12.4):
@@ -431,7 +501,7 @@ func (p *Proxy) forwardMetricsRoute(w http.ResponseWriter, r *http.Request) {
 // including X-Request-Id (C4.1/C12.3). stripHeaders drops listed response
 // headers; appendAfter writes extra bytes AFTER the upstream body (used by
 // /metrics to append the router's swap-state series).
-func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string, body []byte, telemetryModel string, stripHeaders []string, appendAfter func(http.ResponseWriter)) {
+func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string, body []byte, telemetryModel, telemetryUser string, stripHeaders []string, appendAfter func(http.ResponseWriter)) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(p.cfg.Proxy.RequestTimeout)*time.Second)
 	defer cancel()
 
@@ -486,7 +556,8 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string
 
 	if telemetryModel != "" && resp.StatusCode < 300 {
 		// Telemetry only (C12.2) — never billed. Successful responses only.
-		p.recordUsage(telemetryModel, len(body)/4, int(fw.n)/4)
+		// User label = the key that authenticated (panel, S1).
+		p.recordUsage(telemetryModel, telemetryUser, len(body)/4, int(fw.n)/4)
 	}
 }
 
@@ -507,6 +578,75 @@ func (f *flushingWriter) Write(b []byte) (int, error) {
 }
 
 // ── local endpoints ──────────────────────────────────────────────────────────
+
+// stateModel — one model's live row on GET /admin/state (panel, S1).
+type stateModel struct {
+	Key         string   `json:"key"`
+	Ready       bool     `json:"ready"`
+	Base        string   `json:"base,omitempty"`
+	BaseKind    string   `json:"base_kind,omitempty"` // "static" | "pool"
+	PoolPort    int      `json:"pool_port,omitempty"`
+	PID         string   `json:"pid,omitempty"`       // router-started session only
+	MaxModelLen int      `json:"max_model_len"`
+	Aliases     []string `json:"aliases,omitempty"`
+}
+
+// handleState — GET /admin/state (admin key): the one rich snapshot the panel
+// bootstraps from. Composes the existing swapSnapshot() + readiness poll data
+// + port pool; no new state is introduced.
+func (p *Proxy) handleState(w http.ResponseWriter) {
+	info, desired, dyn, cool, pid := p.swapSnapshot()
+
+	models := make([]stateModel, 0, len(p.cfg.Models))
+	for _, name := range sortedModelNames(p.cfg.Models) {
+		m := p.cfg.Models[name]
+		sm := stateModel{
+			Key: name, Ready: p.modelReady(name),
+			MaxModelLen: m.MaxModelLen, Aliases: m.UpstreamNames, PID: pid[name],
+		}
+		if base := p.effectiveBase(name); base != "" {
+			sm.Base = base
+			if _, isDyn := dyn[name]; isDyn {
+				sm.BaseKind = "pool"
+				if prt, err := portOfBase(base); err == nil {
+					sm.PoolPort = prt
+				}
+			} else {
+				sm.BaseKind = "static"
+			}
+		}
+		models = append(models, sm)
+	}
+
+	inUse := p.pool.InUse()
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"models": models,
+		"swap": map[string]any{
+			"phase":                 string(info.Phase),
+			"model":                 info.Model,
+			"port":                  info.Port,
+			"started_at":            info.StartedAt,
+			"last_error":            info.LastError,
+			"last_model":            info.LastModel,
+			"last_finished_at":      info.LastFinishedAt,
+			"last_duration_seconds": info.LastDuration,
+		},
+		"desired":       desired,
+		"demand_load":   p.cfg.Proxy.DemandLoad,
+		"paused":        false, // S3: pause/resume
+		"cooldowns":     cool,
+		"router_upstreams": dyn,
+		"pool": map[string]any{
+			"start":  p.cfg.Proxy.StartPort,
+			"max":    p.cfg.Proxy.MaxPorts,
+			"in_use": inUse,
+			"free":   p.cfg.Proxy.MaxPorts - len(inUse),
+		},
+		"uptime_s": int(time.Since(p.startTime).Seconds()),
+		"version":  version,
+	})
+}
 
 // handleModels — T1: every served name, with max_model_len, plus readiness.
 func (p *Proxy) handleModels(w http.ResponseWriter) {
@@ -541,11 +681,13 @@ func sortedModelNames(models map[string]ModelConfig) []string {
 }
 
 // handleBilling — /v1/billing/usage: private path, behind the service key,
-// telemetry only (portal, 2026-10-25).
+// telemetry only (portal, 2026-10-25). Default user = the PORTAL fingerprint
+// (the portal settles here); admin-key traffic shows under its own
+// "admin-<sha4>" label via ?user=.
 func (p *Proxy) handleBilling(w http.ResponseWriter, r *http.Request) {
 	user := r.URL.Query().Get("user")
 	if user == "" {
-		user = p.telemetryUser()
+		user = "portal-" + p.telemetryUser(p.serviceKey)
 	}
 	rows, err := p.db.Query(
 		"SELECT model, COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cost),0) FROM usage WHERE user = ? GROUP BY model",

@@ -22,6 +22,7 @@ BIN="$T/llama-proxy"
 ROUTER="http://127.0.0.1:15808"
 STATIC_PORT=15801
 KEY="Authorization: Bearer local-svc-key"
+ADMIN="Authorization: Bearer local-admin-key"   # panel S1: admin key (opens /admin/* AND inference routes)
 pass=0; fail=0
 pids=()
 
@@ -63,6 +64,7 @@ proxy:
   request_timeout: 30
   service_key_env: FAKE_SERVICE_KEY
   upstream_key_env: FAKE_UPSTREAM_KEY
+  admin_key_env: FAKE_ADMIN_KEY
   db_path: $T/swaptest.db
   demand_load: true
   swap_cooldown: 3
@@ -91,7 +93,7 @@ EOF
 echo "── start fakes + router"
 python3 "$TESTS/fake_upstream.py" --port "$STATIC_PORT" --name model-a --key-env FAKE_UPSTREAM_KEY \
   2>"$T/static.log" & pids+=($!)
-export FAKE_SERVICE_KEY=local-svc-key FAKE_UPSTREAM_KEY=local-up-key FAKE_STOP_LOG="$T/fake-stop.log"
+export FAKE_SERVICE_KEY=local-svc-key FAKE_UPSTREAM_KEY=local-up-key FAKE_ADMIN_KEY=local-admin-key FAKE_STOP_LOG="$T/fake-stop.log"
 cd "$T"
 "$BIN" --config "$T/config.yaml" > "$T/router.log" 2>&1 & pids+=($!)
 ROUTER_PID=$!
@@ -101,12 +103,14 @@ for i in $(seq 1 60); do
 done
 check "router up" "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$KEY" "$ROUTER/health")"
 
-# ── V2-01: auth on control endpoint (C12: every route) ──────────────────────
+# ── V2-01: auth on control endpoint (panel S1: /admin/* = ADMIN key only) ───
 check "V2-01 /admin/swap 401 no-key" "401" "$(curl -s -o /dev/null -w '%{http_code}' "$ROUTER/admin/swap")"
+check "V2-01b /admin/swap 401 service key" "401" "$(curl -s -o /dev/null -w '%{http_code}' -H "$KEY" "$ROUTER/admin/swap")"
+check "V2-01c /admin/swap 200 admin key"   "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$ADMIN" "$ROUTER/admin/swap")"
 
 # ── V2-02: initial state ─────────────────────────────────────────────────────
-check "V2-02 phase idle" '"phase":"idle"' "$(curl -s -H "$KEY" "$ROUTER/admin/swap")"
-check "V2-02b desired empty" '"desired":""' "$(curl -s -H "$KEY" "$ROUTER/admin/swap")"
+check "V2-02 phase idle" '"phase":"idle"' "$(curl -s -H "$ADMIN" "$ROUTER/admin/swap")"
+check "V2-02b desired empty" '"desired":""' "$(curl -s -H "$ADMIN" "$ROUTER/admin/swap")"
 
 # ── V2-03: readiness (model-a ready on static, model-b cold) ────────────────
 MODELS=""
@@ -131,7 +135,7 @@ check "V2-04 cold 503"        "503" "$(echo "$COLD_HDRS" | head -1)"
 check "V2-04 Retry-After"     "Retry-After" "$COLD_HDRS"
 echo "      cold latency: ${MS}ms (must be fast — C12.6)"
 sleep 0.7
-check "V2-04 demand load started" '"phase":"loading"' "$(curl -s -H "$KEY" "$ROUTER/admin/swap")"
+check "V2-04 demand load started" '"phase":"loading"' "$(curl -s -H "$ADMIN" "$ROUTER/admin/swap")"
 
 # ── V2-05: swap completes → model-b ready, stop_cmd fired at static :15801 ──
 READY=""
@@ -146,7 +150,7 @@ for i in $(seq 1 20); do   # stop_cmd runs after the routing flip — poll for i
   [[ "$STOPLOG" == *"port=$STATIC_PORT"* ]] && break; sleep 0.25
 done
 check "V2-05 stop_cmd fired at static port"   "port=$STATIC_PORT" "$STOPLOG"
-check "V2-05 last duration recorded"          'last_duration_seconds' "$(curl -s -H "$KEY" "$ROUTER/admin/swap")"
+check "V2-05 last duration recorded"          'last_duration_seconds' "$(curl -s -H "$ADMIN" "$ROUTER/admin/swap")"
 
 # ── V2-06: static session is gone ───────────────────────────────────────────
 sleep 1.5
@@ -167,11 +171,11 @@ B_STOPS="$(grep -c 'stop called' "$T/fake-stop.log" 2>/dev/null || echo 0)"
 check "V2-08 router-owned kill: stop_cmd still called once" "1" "$B_STOPS"
 READY_B2="$(curl -s -H "$KEY" "$ROUTER/v1/models" | python3 -c 'import json,sys; d=json.load(sys.stdin); print([m["ready"] for m in d["data"] if m["id"]=="model-b"][0])')"
 check "V2-08 model-b cold again (old session killed)" "False" "$READY_B2"
-check "V2-08 router_upstreams shows pool base" '"model-a":"http://127.0.0.1:159' "$(curl -s -H "$KEY" "$ROUTER/admin/swap")"
+check "V2-08 router_upstreams shows pool base" '"model-a":"http://127.0.0.1:159' "$(curl -s -H "$ADMIN" "$ROUTER/admin/swap")"
 
 # ── V2-09: single-flight — second swap while one is loading → 409 ───────────
-S1="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$KEY" -H 'Content-Type: application/json' -d '{"model":"model-b"}' "$ROUTER/admin/swap")"
-S2="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$KEY" -H 'Content-Type: application/json' -d '{"model":"model-a"}' "$ROUTER/admin/swap")"
+S1="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$ADMIN" -H 'Content-Type: application/json' -d '{"model":"model-b"}' "$ROUTER/admin/swap")"
+S2="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$ADMIN" -H 'Content-Type: application/json' -d '{"model":"model-a"}' "$ROUTER/admin/swap")"
 check "V2-09 first swap 202"  "202" "$S1"
 check "V2-09 concurrent 409"  "409" "$S2"
 
@@ -182,30 +186,47 @@ for i in $(seq 1 30); do
   [ "$READY" = "True" ] && break; sleep 0.5
 done
 check "V2-10 model-b ready" "True" "$READY"
-check "V2-10 chat via pool port" '"usage"' "$(curl -s -H "$KEY" -H 'Content-Type: application/json' -d '{"model":"model-b","max_tokens":8,"messages":[{"role":"user","content":"Hi"}]}' "$ROUTER/v1/chat/completions")"
+check "V2-10 chat via pool port" '"usage"' "$(curl -s -H "$ADMIN" -H 'Content-Type: application/json' -d '{"model":"model-b","max_tokens":8,"messages":[{"role":"user","content":"Hi"}]}' "$ROUTER/v1/chat/completions")"
+
+# ── S1: /admin/state + dual-key auth (panel) ─────────────────────────────────
+check "S1-01 state 200 (admin key)"    "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$ADMIN" "$ROUTER/admin/state")"
+STATE="$(curl -s -H "$ADMIN" "$ROUTER/admin/state")"
+check "S1-01b state has models+pool"   '"in_use"' "$STATE"
+check "S1-01c state uptime+version"    '"uptime_s"' "$STATE"
+check "S1-01d state version label"     "v2.1-panel-s1" "$STATE"
+check "S1-02 state 401 service key"    "401" "$(curl -s -o /dev/null -w '%{http_code}' -H "$KEY" "$ROUTER/admin/state")"
+check "S1-03 state 401 no key"         "401" "$(curl -s -o /dev/null -w '%{http_code}' "$ROUTER/admin/state")"
+check "S1-04 admin key on /v1/models"  "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$ADMIN" "$ROUTER/v1/models")"
+check "S1-05 admin key on chat"        "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$ADMIN" -H 'Content-Type: application/json' -d '{"model":"model-b","max_tokens":8,"messages":[{"role":"user","content":"Hi"}]}' "$ROUTER/v1/chat/completions")"
+POOLCHECK="$(echo "$STATE" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+u=d["pool"]["in_use"]; mb=[m for m in d["models"] if m["key"]=="model-b"][0]
+print("OK" if u==[15900] and mb["pool_port"]==15900 and mb["base_kind"]=="pool" and mb["ready"] else "BAD in_use=%s mb=%s" % (u,mb))')"
+check "S1-06 pool in_use + model-b pool_port/base_kind" "OK" "$POOLCHECK"
 
 # ── V2-11/12: error paths ───────────────────────────────────────────────────
-check "V2-11 no-cmd model → 400"  "400" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$KEY" -H 'Content-Type: application/json' -d '{"model":"model-e"}' "$ROUTER/admin/swap")"
-check "V2-12 unknown model → 404" "404" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$KEY" -H 'Content-Type: application/json' -d '{"model":"model-x"}' "$ROUTER/admin/swap")"
-check "V2-12b bad body → 400"     "400" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$KEY" -H 'Content-Type: application/json' -d '{}' "$ROUTER/admin/swap")"
+check "V2-11 no-cmd model → 400"  "400" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$ADMIN" -H 'Content-Type: application/json' -d '{"model":"model-e"}' "$ROUTER/admin/swap")"
+check "V2-12 unknown model → 404" "404" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$ADMIN" -H 'Content-Type: application/json' -d '{"model":"model-x"}' "$ROUTER/admin/swap")"
+check "V2-12b bad body → 400"     "400" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$ADMIN" -H 'Content-Type: application/json' -d '{}' "$ROUTER/admin/swap")"
 
 # ── V2-13/14: failed load → error recorded + cooldown + 429 ─────────────────
-curl -s -o /dev/null -X POST -H "$KEY" -H 'Content-Type: application/json' -d '{"model":"model-c"}' "$ROUTER/admin/swap"
+curl -s -o /dev/null -X POST -H "$ADMIN" -H 'Content-Type: application/json' -d '{"model":"model-c"}' "$ROUTER/admin/swap"
 sleep 3
-STATE="$(curl -s -H "$KEY" "$ROUTER/admin/swap")"
+STATE="$(curl -s -H "$ADMIN" "$ROUTER/admin/swap")"
 check "V2-13 failed load recorded"   '"last_model":"model-c"' "$STATE"
 check "V2-13 last_error set"         "exited before ready" "$(echo "$STATE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["last_error"])')"
 check "V2-13 cooldown set"           "'model-c'" "$(echo "$STATE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cooldowns"])')"
-check "V2-14 retry during cooldown → 429" "429" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$KEY" -H 'Content-Type: application/json' -d '{"model":"model-c"}' "$ROUTER/admin/swap")"
+check "V2-14 retry during cooldown → 429" "429" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$ADMIN" -H 'Content-Type: application/json' -d '{"model":"model-c"}' "$ROUTER/admin/swap")"
 
 # ── V2-15: abort an in-flight (never-ready) load ────────────────────────────
 sleep 2   # let model-c cooldown mostly lapse (model-d has none yet)
-A1="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$KEY" -H 'Content-Type: application/json' -d '{"model":"model-d"}' "$ROUTER/admin/swap")"
+A1="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$ADMIN" -H 'Content-Type: application/json' -d '{"model":"model-d"}' "$ROUTER/admin/swap")"
 check "V2-15 load accepted" "202" "$A1"
 sleep 1.5
-A2="$(curl -s -H "$KEY" -X POST "$ROUTER/admin/swap/abort")"
+A2="$(curl -s -H "$ADMIN" -X POST "$ROUTER/admin/swap/abort")"
 check "V2-15 abort accepted" "aborted" "$A2"
-check "V2-15 phase idle after abort" '"phase":"idle"' "$(curl -s -H "$KEY" "$ROUTER/admin/swap")"
+check "V2-15 phase idle after abort" '"phase":"idle"' "$(curl -s -H "$ADMIN" "$ROUTER/admin/swap")"
 sleep 1
 LEFT="$(pgrep -fc 'sleep 60')"
 check "V2-15 no orphaned child (sleep 60)" "0" "$LEFT"
@@ -231,8 +252,22 @@ check "V2-17g cache_salt 200"    "200" "$(curl -s -o /dev/null -w '%{http_code}'
 check "V2-17h tokenize"          '"count"' "$(curl -s -H "$KEY" -H 'Content-Type: application/json' -d '{"model":"model-b","messages":[{"role":"user","content":"Hello"}]}' "$ROUTER/tokenize")"
 check "V2-17i health 200"        "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$KEY" "$ROUTER/health")"
 
+# ── S1-07: boot WITHOUT admin key → /admin/* 404 (panel disabled), service routes intact ──
+sed -e 's/15808/15809/; s|swaptest\.db|swaptest2.db|' "$T/config.yaml" > "$T/config-noadmin.yaml"
+env -u FAKE_ADMIN_KEY "$BIN" --config "$T/config-noadmin.yaml" > "$T/router-noadmin.log" 2>&1 &
+NA_PID=$!; pids+=($NA_PID)
+ROUTER2="http://127.0.0.1:15809"
+for i in $(seq 1 40); do
+  code="$(curl -s -o /dev/null -w '%{http_code}' -H "$KEY" "$ROUTER2/v1/models" || true)"
+  [ "$code" = "200" ] && break; sleep 0.25
+done
+check "S1-07 2nd router up (no admin key)"  "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$KEY" "$ROUTER2/v1/models")"
+check "S1-07b state 404 (no admin key)"     "404" "$(curl -s -o /dev/null -w '%{http_code}' -H "$ADMIN" "$ROUTER2/admin/state")"
+check "S1-07c swap 404 (no admin key)"      "404" "$(curl -s -o /dev/null -w '%{http_code}' -H "$ADMIN" "$ROUTER2/admin/swap")"
+kill -TERM "$NA_PID" 2>/dev/null || true
+
 # ── V2-18: graceful shutdown kills router-managed sessions ──────────────────
-B_BASE="$(curl -s -H "$KEY" "$ROUTER/admin/swap" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("router_upstreams",{}).get("model-b",""))')"
+B_BASE="$(curl -s -H "$ADMIN" "$ROUTER/admin/swap" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("router_upstreams",{}).get("model-b",""))')"
 B_PORT="${B_BASE##*:}"
 echo "      model-b pool port for shutdown check: ${B_PORT:-unknown}"
 kill -TERM "$ROUTER_PID" 2>/dev/null

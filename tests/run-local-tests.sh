@@ -73,4 +73,16 @@ timeout 2 curl -s -N "$R/v1/chat/completions" -H "$AUTH" -H 'Content-Type: appli
 sleep 3
 check "T7 disconnect cancels" " 0.0" "$(curl -s "$R/metrics" -H "$AUTH" | grep -E '^vllm:num_requests_running')"
 
+# ── S1: dual-key admin (optional here — ADMINKEY set at S3 deploy) ──────────
+AK="${ADMINKEY:-}"
+if [ -n "$AK" ]; then
+  AUTHA="Authorization: Bearer $AK"
+  check "S1 state 200 admin key"   "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" "$R/admin/state")"
+  check "S1 state 401 service key" "401" "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" "$R/admin/state")"
+  check "S1 models 200 admin key"  "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" "$R/v1/models")"
+  check "S1 state version label"   "v2.1-panel-s1" "$(curl -s -H "$AUTHA" "$R/admin/state")"
+else
+  echo "      (ADMINKEY not set — S1 dual-key checks skipped)"
+fi
+
 echo "=== RESULT: $pass passed, $fail failed ==="

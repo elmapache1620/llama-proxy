@@ -1,9 +1,7 @@
 package main
 
 import (
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"log"
 )
 
@@ -31,22 +29,18 @@ func openTelemetry(path string) (*sql.DB, error) {
 	return db, nil
 }
 
-// telemetryUser fingerprints the service key so key rotations stay distinguishable
-// without ever storing the key itself (no secrets in the DB).
-func (p *Proxy) telemetryUser() string {
-	sum := sha256.Sum256([]byte(p.serviceKey))
-	return "portal-" + hex.EncodeToString(sum[:4])
-}
-
-// recordUsage stores one telemetry row. Token counts are bytes/4 estimates —
-// explicitly acceptable for telemetry by the portal (2026-10-25: "character-based
-// token estimates are fine for your telemetry. Billing uses only vLLM's own usage block").
-func (p *Proxy) recordUsage(model string, inTok, outTok int) {
+// recordUsage stores one telemetry row. user = fingerprint of the key that
+// authenticated the request (panel, S1): "portal-<sha4>" or "admin-<sha4>" —
+// rotations stay distinguishable, the key itself never reaches the DB.
+// Token counts are bytes/4 estimates — explicitly acceptable for telemetry by
+// the portal (2026-10-25: "character-based token estimates are fine for your
+// telemetry. Billing uses only vLLM's own usage block").
+func (p *Proxy) recordUsage(model, user string, inTok, outTok int) {
 	mc := p.cfg.Models[model]
 	cost := float64(inTok)/1e6*mc.CostPer1M + float64(outTok)/1e6*mc.OutCostPer1M
 	if _, err := p.db.Exec(
 		"INSERT INTO usage (model,user,input_tokens,output_tokens,cost) VALUES (?,?,?,?,?)",
-		model, p.telemetryUser(), inTok, outTok, cost,
+		model, user, inTok, outTok, cost,
 	); err != nil {
 		log.Printf("telemetry: insert failed: %v", err)
 	}

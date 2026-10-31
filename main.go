@@ -29,6 +29,9 @@ import (
 	"time"
 )
 
+// version — build label surfaced on GET /admin/state (panel, S1).
+const version = "v2.1-panel-s1"
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
@@ -60,8 +63,14 @@ func main() {
 	if upstreamKey == "" {
 		log.Fatalf("%s is not set — the upstream vLLM api-key is REQUIRED (C2.3). Generate out-of-band: openssl rand -hex 32", cfg.Proxy.UpstreamKeyEnv)
 	}
+	// Admin key (panel, S1): OPTIONAL at boot — unset means /admin/* answers
+	// 404 (panel disabled) and inference routes accept the service key only.
+	adminKey := os.Getenv(cfg.Proxy.AdminKeyEnv)
+	if adminKey == "" {
+		log.Printf("admin: %s not set — /admin/* panel routes disabled (404) until it is provisioned", cfg.Proxy.AdminKeyEnv)
+	}
 
-	p, err := NewProxy(cfg, serviceKey, upstreamKey)
+	p, err := NewProxy(cfg, serviceKey, upstreamKey, adminKey)
 	if err != nil {
 		log.Fatalf("proxy: %v", err)
 	}

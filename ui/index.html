@@ -101,6 +101,17 @@
     </div>
 
     <div class="card">
+      <h2>In flight <span class="muted" style="text-transform:none">— live · Cancel aborts the upstream request (client stream ends)</span></h2>
+      <table>
+        <thead><tr>
+          <th>id</th><th>model</th><th>request</th><th>remote</th><th>elapsed</th><th>bytes</th><th style="text-align:right">action</th>
+        </tr></thead>
+        <tbody id="inflight-rows"></tbody>
+      </table>
+      <div id="inflight-empty" class="muted" style="padding:8px 12px;font-size:12px">nothing in flight</div>
+    </div>
+
+    <div class="card">
       <h2>Models</h2>
       <table>
         <thead><tr>
@@ -108,6 +119,18 @@
         </tr></thead>
         <tbody id="model-rows"></tbody>
       </table>
+    </div>
+
+    <div class="card">
+      <h2>Recent <span class="muted" style="text-transform:none">— last 100 completions · token columns are bytes/4 estimates until S6</span></h2>
+      <div style="max-height:240px;overflow:auto">
+      <table>
+        <thead><tr>
+          <th>time</th><th>model</th><th>path</th><th>outcome</th><th>duration</th><th>in~tok</th><th>out~tok</th>
+        </tr></thead>
+        <tbody id="recent-rows"></tbody>
+      </table>
+      </div>
     </div>
 
     <div class="card">
@@ -143,6 +166,7 @@
 
 const $ = (id) => document.getElementById(id);
 let STATE = null;          // latest /admin/state snapshot
+let IF = {inflight: [], recent: []}; // S4: latest /admin/inflight snapshot
 let logES = null;          // logs EventSource (re-created on stream change)
 const logLines = [];       // capped line buffer
 const LOG_MAX = 4000;
@@ -238,6 +262,44 @@ function renderStatus() {
 // 1s tick for the swap elapsed counter (state events are sparse).
 setInterval(() => { if (STATE && STATE.swap && STATE.swap.phase !== "idle") renderStatus(); }, 1000);
 
+// ── in-flight table + recent strip (S4) ─────────────────────────────────────
+// Server frames arrive 250ms-coalesced per request; the live duration is
+// computed CLIENT-SIDE from each row's start time on a 1s tick, so a
+// prefill-waiting row (no bytes flowing) still counts up.
+function renderInflight() {
+  const live = IF.inflight || [];
+  $("inflight-rows").innerHTML = live.map(x => {
+    const el = Math.max(0, (Date.now() - new Date(x.start).getTime()) / 1000);
+    return `<tr>
+      <td class="mono muted">${esc(x.id)}</td>
+      <td class="mono">${esc(x.model || "—")}</td>
+      <td class="mono muted">${esc(x.method)} ${esc(x.path)}</td>
+      <td class="mono muted">${esc(x.remote)}</td>
+      <td class="mono">${el >= 60 ? fmtDur(el) : el.toFixed(1) + "s"}</td>
+      <td class="mono">${x.resp_bytes || 0}</td>
+      <td style="text-align:right"><button data-cancel="${esc(x.id)}" class="danger">Cancel</button></td>
+    </tr>`;
+  }).join("");
+  $("inflight-empty").style.display = live.length ? "none" : "block";
+  $("recent-rows").innerHTML = (IF.recent || []).map(x => `<tr>
+    <td class="mono muted">${new Date(x.start).toLocaleTimeString()}</td>
+    <td class="mono">${esc(x.model || "—")}</td>
+    <td class="mono muted">${esc(x.path)}</td>
+    <td class="mono">${esc(x.outcome || "?")}${x.status ? " · " + x.status : ""}</td>
+    <td class="mono">${(x.duration_ms / 1000).toFixed(1)}s</td>
+    <td class="mono muted">${x.in_tok || 0}</td>
+    <td class="mono muted">${x.out_tok || 0}</td>
+  </tr>`).join("");
+}
+setInterval(renderInflight, 1000);
+renderInflight();
+
+$("inflight-rows").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-cancel]");
+  if (!b) return;
+  act(`/admin/inflight/${b.dataset.cancel}/cancel`, undefined, "cancel " + b.dataset.cancel);
+});
+
 // ── GPU row (router-side dcgm scrape, 5s poll) ──────────────────────────────
 async function pollGpu() {
   try {
@@ -270,6 +332,12 @@ function connectEvents() {
       renderStatus();
       renderLogStreams();
     } catch (err) { console.error("bad state frame", err); }
+  });
+  es.addEventListener("inflight", (e) => {
+    try {
+      IF = JSON.parse(e.data);
+      renderInflight();
+    } catch (err) { console.error("bad inflight frame", err); }
   });
   es.onerror = () => {
     // EventSource auto-reconnects; surface briefly if the auth died.

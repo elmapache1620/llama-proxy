@@ -52,10 +52,25 @@ func (p *Proxy) handleEvents(w http.ResponseWriter, r *http.Request) {
 	})
 	defer unsub()
 
+	// S4: in-flight frames (live rows + recent ring). Same drop-on-overflow
+	// safety — every frame is full state.
+	ifch := make(chan []byte, sseConnBuf)
+	unsubInflight := event.Subscribe(p.bus, func(ev inflightEvent) {
+		select {
+		case ifch <- ev.payload:
+		default:
+		}
+	})
+	defer unsubInflight()
+
 	if data, err := p.stateJSON(); err == nil {
 		fmt.Fprintf(w, "event: state\ndata: %s\n\n", data)
 		fl.Flush()
 	}
+	// S4: inflight bootstrap frame — the UI has live rows + the recent
+	// strip immediately, without waiting for the first change.
+	fmt.Fprintf(w, "event: inflight\ndata: %s\n\n", p.inflight.Snapshot())
+	fl.Flush()
 
 	ka := time.NewTicker(30 * time.Second)
 	defer ka.Stop()
@@ -65,6 +80,9 @@ func (p *Proxy) handleEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case data := <-ch:
 			fmt.Fprintf(w, "event: state\ndata: %s\n\n", data)
+			fl.Flush()
+		case data := <-ifch:
+			fmt.Fprintf(w, "event: inflight\ndata: %s\n\n", data)
 			fl.Flush()
 		case <-ka.C:
 			fmt.Fprint(w, ": keepalive\n\n")

@@ -23,6 +23,7 @@ import (
 // (backpressuring) bus publisher.
 
 const evTypeState = uint32(0x0101)
+const evTypeInflight = uint32(0x0102)
 
 // stateEvent carries a pre-serialized /admin/state document.
 type stateEvent struct {
@@ -30,6 +31,16 @@ type stateEvent struct {
 }
 
 func (stateEvent) Type() uint32 { return evTypeState }
+
+// inflightEvent carries a pre-serialized /admin/inflight document (S4):
+// live in-flight rows + the recent-completion ring. Same snapshot
+// doctrine as stateEvent — one idempotent frame, the UI never merges
+// deltas.
+type inflightEvent struct {
+	payload []byte
+}
+
+func (inflightEvent) Type() uint32 { return evTypeInflight }
 
 // emitState — publish a fresh snapshot to the SSE bus. Called on readiness
 // changes and swap transitions. No-op (harmless) with no subscribers.
@@ -177,4 +188,36 @@ func (p *Proxy) unloadModel(name string) error {
 	}
 	log.Printf("unload: %q stopped (session on %s)", name, base)
 	return nil
+}
+
+// ── Panel controls (S4): in-flight table + operator cancel ─────────────────
+
+// handleInflight — GET /admin/inflight (admin key): live in-flight rows +
+// the recent-completion ring (last 100). Also the SSE bootstrap frame
+// (sse.go) — a new connection gets the full picture before the first
+// change lands.
+func (p *Proxy) handleInflight(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(p.inflight.Snapshot())
+}
+
+// handleInflightCancel — POST /admin/inflight/{id}/cancel (admin key):
+// operator abort. Cancels the tracked request's derived context, which
+// aborts the upstream request (same semantics as a client disconnect,
+// C12.7) — the client's stream simply ends. 404 when the id is unknown
+// (already completed or never existed).
+func (p *Proxy) handleInflightCancel(w http.ResponseWriter, id string) {
+	if id == "" || strings.ContainsAny(id, "/") {
+		writeError(w, http.StatusNotFound, "not_found",
+			"route not allowed: /admin/inflight/{id}/cancel")
+		return
+	}
+	if !p.inflight.Cancel(id) {
+		writeError(w, http.StatusNotFound, "not_found",
+			fmt.Sprintf("no in-flight request with id %q (already completed or unknown)", id))
+		return
+	}
+	log.Printf("panel: in-flight request %s canceled by operator", id)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "id": id})
 }

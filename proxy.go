@@ -74,6 +74,9 @@ type Proxy struct {
 	// and demand-load is suppressed; MANUAL swaps still work (maintenance
 	// window). In-flight requests run to completion.
 	paused atomic.Bool
+
+	// ── panel (S4): in-flight table + operator cancel ──
+	inflight *inflightTracker
 }
 
 func NewProxy(cfg Config, serviceKey, upstreamKey, adminKey string) (*Proxy, error) {
@@ -105,6 +108,11 @@ func NewProxy(cfg Config, serviceKey, upstreamKey, adminKey string) (*Proxy, err
 		cooldown:  make(map[string]time.Time),
 		swap:      SwapInfo{Phase: phaseIdle}, // zero value would be "" — RequestSwap would see it as "busy"
 	}
+	// S4: in-flight tracker — snapshot frames onto the panel bus (the bus is
+	// typed per event, so a second Subscribe picks these up; sse.go).
+	p.inflight = newInflightTracker(func(data []byte) {
+		event.Publish(p.bus, inflightEvent{payload: data})
+	})
 	p.refreshModels(context.Background())
 	go p.pollLoop()
 	return p, nil
@@ -454,9 +462,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.handlePauseResume(w, false)
 		case path == "/admin/models/unload" && r.Method == http.MethodPost:
 			p.handleUnload(w, r)
+		case path == "/admin/inflight" && r.Method == http.MethodGet:
+			p.handleInflight(w) // S4: live rows + recent ring
+		case strings.HasPrefix(path, "/admin/inflight/") && r.Method == http.MethodPost:
+			id := strings.TrimSuffix(strings.TrimPrefix(path, "/admin/inflight/"), "/cancel")
+			p.handleInflightCancel(w, id) // S4: operator abort
 		default:
 			writeError(w, http.StatusNotFound, "not_found",
-				"route not allowed: /admin/ (panel UI), /admin/swap (GET/POST), /admin/swap/abort (POST), /admin/state (GET), /admin/events (GET,SSE), /admin/logs (GET,SSE), /admin/gpu (GET), /admin/pause (POST), /admin/resume (POST), /admin/models/unload (POST)")
+				"route not allowed: /admin/ (panel UI), /admin/swap (GET/POST), /admin/swap/abort (POST), /admin/state (GET), /admin/events (GET,SSE), /admin/logs (GET,SSE), /admin/gpu (GET), /admin/pause (POST), /admin/resume (POST), /admin/models/unload (POST), /admin/inflight (GET), /admin/inflight/{id}/cancel (POST)")
 		}
 		return
 	}
@@ -583,15 +596,58 @@ func (p *Proxy) forwardMetricsRoute(w http.ResponseWriter, r *http.Request) {
 // including X-Request-Id (C4.1/C12.3). stripHeaders drops listed response
 // headers; appendAfter writes extra bytes AFTER the upstream body (used by
 // /metrics to append the router's swap-state series).
+//
+// Panel (S4): every forwarded request is tracked in the in-flight table
+// under a derived context the admin panel can cancel (operator abort —
+// same upstream-abort semantics as a client disconnect, C12.7). On
+// completion the row lands in the recent ring with outcome, duration and
+// bytes/4 token estimates (S6 upgrades to real tokens).
 func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string, body []byte, telemetryModel, telemetryUser string, stripHeaders []string, appendAfter func(http.ResponseWriter)) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(p.cfg.Proxy.RequestTimeout)*time.Second)
 	defer cancel()
+
+	// S4: derived, cancellable context for the panel's operator-abort.
+	// Cancelling it aborts the upstream request; the client sees the stream
+	// end (same as a disconnect).
+	dctx, dcancel := context.WithCancel(ctx)
+	defer dcancel()
+
+	id := p.inflight.Add(r, telemetryModel, dcancel)
+	var status int
+	var respBytes int64
+	var copyErr error
+	// Runs before dcancel/cancel (LIFO), so the context states below still
+	// reflect WHO cancelled: ctx = client disconnect/timeout, dctx = operator.
+	defer func() {
+		var outcome string
+		switch {
+		case dctx.Err() == context.Canceled && ctx.Err() == nil:
+			outcome = "canceled" // operator cancel from the panel
+		case status == 0:
+			outcome = "no_response" // upstream never answered (502, or client gone first)
+		case copyErr != nil:
+			// Body delivery ended early. NOTE: a client that received the
+			// FULL body and then hung up leaves copyErr == nil, so a clean
+			// 200 is never mislabeled by the client's farewell (curl always
+			// closes right after a non-stream response).
+			if ctx.Err() != nil {
+				outcome = "aborted" // client disconnect or request timeout mid-stream
+			} else {
+				outcome = "error" // upstream died mid-body
+			}
+		case status >= 400:
+			outcome = "error"
+		default:
+			outcome = "ok"
+		}
+		p.inflight.Finalize(id, outcome, int64(len(body))/4, respBytes/4)
+	}()
 
 	var reqBody io.Reader
 	if len(body) > 0 {
 		reqBody = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, r.Method, targetURL, reqBody)
+	req, err := http.NewRequestWithContext(dctx, r.Method, targetURL, reqBody)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "proxy_error", "failed to build upstream request")
 		return
@@ -605,14 +661,19 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string
 
 	resp, err := p.client.Do(req)
 	if err != nil {
-		if ctx.Err() != nil {
-			return // client went away (C12.7) — upstream already cancelled, nothing to write
+		if ctx.Err() != nil || dctx.Err() != nil {
+			if dctx.Err() == context.Canceled && ctx.Err() == nil {
+				log.Printf("upstream %s: request %s canceled by operator (panel)", targetURL, id)
+			}
+			return // client went away (C12.7) or operator cancel — nothing to write
 		}
 		log.Printf("upstream %s: %v", targetURL, err)
 		writeError(w, http.StatusBadGateway, "proxy_error", "upstream request failed")
 		return
 	}
 	defer resp.Body.Close()
+	status = resp.StatusCode
+	p.inflight.SetStatus(id, status)
 
 	strip := map[string]bool{}
 	for _, h := range stripHeaders {
@@ -628,10 +689,14 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string
 	}
 	w.WriteHeader(resp.StatusCode)
 
-	fw := &flushingWriter{w: w}
-	if _, err := io.Copy(fw, resp.Body); err != nil && ctx.Err() == nil {
-		log.Printf("upstream %s: copy: %v", targetURL, err)
+	fw := &flushingWriter{w: w, track: func(n int) { p.inflight.AddResponseBytes(id, n) }}
+	if _, err := io.Copy(fw, resp.Body); err != nil {
+		copyErr = err
+		if ctx.Err() == nil && dctx.Err() == nil {
+			log.Printf("upstream %s: copy: %v", targetURL, err)
+		}
 	}
+	respBytes = fw.n
 	if appendAfter != nil {
 		appendAfter(w)
 	}
@@ -644,15 +709,21 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string
 }
 
 // flushingWriter — flushes after EVERY write so SSE chunks reach the portal
-// as they arrive (C12.1). n counts response bytes for telemetry.
+// as they arrive (C12.1). n counts response bytes for telemetry; track (S4)
+// feeds per-write byte deltas into the in-flight tracker (250ms-coalesced
+// there).
 type flushingWriter struct {
-	w http.ResponseWriter
-	n int64
+	w     http.ResponseWriter
+	n     int64
+	track func(n int)
 }
 
 func (f *flushingWriter) Write(b []byte) (int, error) {
 	n, err := f.w.Write(b)
 	f.n += int64(n)
+	if f.track != nil && n > 0 {
+		f.track(n)
+	}
 	if fl, ok := f.w.(http.Flusher); ok {
 		fl.Flush()
 	}
@@ -823,6 +894,9 @@ func writeError(w http.ResponseWriter, status int, typ, msg string) {
 
 func (p *Proxy) Close() {
 	p.closed.Store(true)
+	if p.inflight != nil {
+		p.inflight.Close() // S4: stop emitting before the bus closes
+	}
 	// Kill every router-started session (process-group TERM→KILL): a router
 	// restart must never orphan a vLLM child holding a pool port + VRAM.
 	p.swapMu.Lock()

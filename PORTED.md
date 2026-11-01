@@ -18,6 +18,7 @@ llama-proxy-go contains code ported from **[llama-swap](https://github.com/mostl
 | `internal/logmon/group.go` | `internal/logmon/group.go` | verbatim |
 | `internal/logmon/logging_test.go` | `internal/logmon/logging_test.go` | verbatim |
 | `internal/logmon/group_test.go` | `internal/logmon/group_test.go` | verbatim |
+| `inflight.go` (S4) | `internal/server/inflight.go` | **adapted, not verbatim**: 250ms-batched response-byte updates, non-blocking outbox, and per-request cancel context ported as-is; wire format changed to full snapshots (upstream's upsert/remove envelopes dropped — our S2 snapshot doctrine); tracker trimmed to the router's needs (no response headers, no metadata) |
 
 No new dependencies were added: `go.mod` remains `gopkg.in/yaml.v3` +
 `github.com/mattn/go-sqlite3`.

@@ -35,7 +35,7 @@ if [ -n "${ADMINKEY:-}" ]; then
   check "S1 state version label"   v2.1-panel-s4 "$(curl -s -H "$AUTHA" $ROUTER/admin/state | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null)"
   # ── S4: in-flight table ───────────────────────────────────────────────────
   check "S4 inflight 200 admin key"  200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/admin/inflight)"
-  check "S4 inflight 401 service key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" $ROUTER/admin/inflight)"
+  check "S4 inflight 401 service key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ***" $ROUTER/admin/inflight)"
   EVIF="$(timeout 2 curl -s -N --user a:"$ADMINKEY" $ROUTER/admin/events | head -c 4000)"
   check "S4 events inflight frame"   yes "$(echo "$EVIF" | grep -q 'event: inflight' && echo yes)"
   # ── S3: panel UI + controls (Basic auth: password = admin key) ─────────

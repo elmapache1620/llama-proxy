@@ -32,7 +32,7 @@ if [ -n "${ADMINKEY:-}" ]; then
   check "S1 state 200 admin key"   200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/admin/state)"
   check "S1 state 401 service key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KEY" $ROUTER/admin/state)"
   check "S1 models 200 admin key"  200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/v1/models)"
-  check "S1 state version label"   v2.1-panel-s6 "$(curl -s -H "$AUTHA" $ROUTER/admin/state | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null)"
+  check "S1 state version label"   v2.1-panel-s7 "$(curl -s -H "$AUTHA" $ROUTER/admin/state | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null)"
   # ── S4: in-flight table ───────────────────────────────────────────────────
   check "S4 inflight 200 admin key"  200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/admin/inflight)"
   check "S4 inflight 401 service key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KEY" $ROUTER/admin/inflight)"
@@ -55,6 +55,23 @@ r=d["rows"][0] if d["rows"] else {}
 print("%s %s %s %s" % (r.get("model","?"), r.get("status","?"), r.get("src","?"), r.get("out_tok",0)))' 2>/dev/null)"
   check "S6 newest row is the live chat"  "qwen3.8-27b 200 usage" "$S6ROW"
   check "S6 live row has real out tokens" "yes" "$(echo "$S6ROW" | awk '{exit !($4 ~ /^[1-9][0-9]*$/)}' && echo yes)"
+  # ── S7: playground (UI-only — verify the embedded surface + its wire shape)
+  PGHTML="$(curl -s --user admin:"$ADMINKEY" $ROUTER/admin/)"
+  check "S7 panel has playground page"  yes "$(echo "$PGHTML" | grep -q 'id="page-playground"' && echo yes)"
+  check "S7 panel has Stop button"      yes "$(echo "$PGHTML" | grep -q 'id="pg-stop"' && echo yes)"
+  check "S7 UI always sends include_usage" yes "$(echo "$PGHTML" | grep -q 'include_usage' && echo yes)"
+  # small STREAMED chat = the playground's exact payload (stream + include_usage)
+  curl -sN -o /tmp/verify-pg-stream.txt -H "$AUTH" -H 'Content-Type: application/json' \
+    -d '{"model":"qwen3.8-27b","messages":[{"role":"user","content":"Say hi"}],"max_tokens":24,"stream":true,"stream_options":{"include_usage":true}}' \
+    $ROUTER/v1/chat/completions
+  check "S7 stream usage chunk" yes "$(grep -q '"prompt_tokens"' /tmp/verify-pg-stream.txt && echo yes)"
+  check "S7 stream DONE"        yes "$(grep -q 'data: \[DONE\]' /tmp/verify-pg-stream.txt && echo yes)"
+  S7ROW="$(sleep 1; curl -s -H "$AUTHA" "$ROUTER/admin/activity?limit=1&sort=id&order=desc" | python3 -c 'import json,sys
+d=json.load(sys.stdin)
+r=d["rows"][0] if d["rows"] else {}
+print("%s %s" % (r.get("src","?"), r.get("out_tok",0)))' 2>/dev/null)"
+  check "S7 newest row is real (usage)" "usage" "$(echo "$S7ROW" | awk '{print $1}')"
+  check "S7 playground row real out tokens" "yes" "$(echo "$S7ROW" | awk '{exit !($2 ~ /^[1-9][0-9]*$/)}' && echo yes)"
   # ── S3: panel UI + controls (Basic auth: password = admin key) ─────────
   check "S3 panel 401 no creds"    401 "$(curl -s -o /dev/null -w '%{http_code}' $ROUTER/admin/)"
   check "S3 panel 200 Basic key"   200 "$(curl -s -o /dev/null -w '%{http_code}' --user admin:"$ADMINKEY" $ROUTER/admin/)"

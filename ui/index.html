@@ -67,7 +67,18 @@
   #logbox .lproxy { color: var(--fg); }
   #logbox .lmodel { color: var(--accent); }
   #logbox .lhead { color: var(--muted); }
-input[type=number] { background:#0b0f14; border:1px solid var(--line); color:var(--fg); padding:3px 6px; border-radius:6px; font-size:12px; font-family:inherit; }
+  /* S7 playground */
+  #pg-msgs { max-height: calc(100vh - 330px); min-height: 180px; overflow: auto;
+             padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+  .pg-msg { display: flex; flex-direction: column; }
+  .pg-msg.pg-user { align-items: flex-end; }
+  .pg-bubble { max-width: 80%; padding: 7px 11px; border-radius: 10px;
+               white-space: pre-wrap; word-break: break-word; font-size: 13.5px; }
+  .pg-user .pg-bubble { background: #16324f; border: 1px solid #264d78; }
+  .pg-assistant .pg-bubble { background: var(--panel); border: 1px solid var(--border); }
+  .pg-meta { font-size: 11px; margin-top: 3px; }
+  .pg-user .pg-meta { text-align: right; }
+input[type=number] { background:#0b0f14; border:1px solid var(--border); color:var(--fg); padding:3px 6px; border-radius:6px; font-size:12px; font-family:inherit; }
 </style>
 </head>
 <body>
@@ -77,6 +88,7 @@ input[type=number] { background:#0b0f14; border:1px solid var(--line); color:var
   <span class="muted" id="uptime" style="font-size:12px"></span>
   <nav>
     <a href="#/status" id="nav-status">Status</a>
+    <a href="#/playground" id="nav-playground">Playground</a>
     <a href="#/activity" id="nav-activity">Activity</a>
     <a href="#/logs" id="nav-logs">Logs</a>
   </nav>
@@ -152,6 +164,24 @@ input[type=number] { background:#0b0f14; border:1px solid var(--line); color:var
         <div><b>after</b> <input type="number" id="ttl-sec" min="0" step="30" value="0" style="width:72px"> <span class="muted">s idle</span></div>
         <div><b>serving model too</b> <input type="checkbox" id="ttl-des" title="unchecked (default): the desired/serving model stays warm"></div>
         <button id="btn-ttl">apply</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="page-playground" hidden>
+    <div class="card">
+      <h2>Playground <span class="muted" style="text-transform:none">— chat against the live router · always sends stream_options.include_usage (activity rows are real) · Stop aborts the upstream request (S4 cancel)</span></h2>
+      <div class="logbar">
+        <label>model
+          <select id="pg-model"></select></label>
+        <span id="pg-state" class="muted" style="font-size:12px"></span>
+        <button id="btn-pg-clear" class="warn" style="margin-left:auto">Clear</button>
+      </div>
+      <div id="pg-msgs"></div>
+      <div class="logbar" style="border-top:1px solid var(--border);border-bottom:0">
+        <input type="text" id="pg-input" placeholder="say something…  (Enter to send)" style="flex:1;min-width:200px;background:#0b0f14;border:1px solid var(--border);color:var(--fg);padding:6px 10px;border-radius:6px;font-size:13px;font-family:inherit">
+        <button id="pg-send">Send</button>
+        <button id="pg-stop" class="danger" hidden>Stop</button>
       </div>
     </div>
   </section>
@@ -337,7 +367,7 @@ function renderInflight() {
     <td class="mono muted">${x.out_tok || 0}</td>
   </tr>`).join("");
 }
-setInterval(renderInflight, 1000);
+setInterval(() => { renderInflight(); pgClaimInflight(); }, 1000);
 renderInflight();
 
 $("inflight-rows").addEventListener("click", (e) => {
@@ -379,12 +409,14 @@ function connectEvents() {
       renderTtl();
       renderLogStreams();
       if (location.hash === "#/activity") actModelOptions();
+      if (location.hash === "#/playground") pgModelOptions();
     } catch (err) { console.error("bad state frame", err); }
   });
   es.addEventListener("inflight", (e) => {
     try {
       IF = JSON.parse(e.data);
       renderInflight();
+      pgClaimInflight();
     } catch (err) { console.error("bad inflight frame", err); }
   });
   es.onerror = () => {
@@ -440,6 +472,217 @@ $("act-status").onchange = (e) => { ACT.status = e.target.value; ACT.page = 1; l
 $("act-refresh").onclick = () => loadActivity();
 $("act-prev").onclick = () => { if (ACT.page > 1) { ACT.page--; loadActivity(); } };
 $("act-next").onclick = () => { ACT.page++; loadActivity(); };
+
+// ── Playground (S7): UI-only chat against the live router ──────────────────
+// Zero backend: the existing inference route does the streaming, and Stop
+// uses the S4 operator-cancel endpoint. Every request sends
+// stream_options.include_usage, so the final chunk carries the REAL token
+// counts — the S6 activity row for this conversation is src=usage, not a
+// bytes/4 estimate.
+//
+// In-flight attribution (UI-only, no server support): the panel already
+// holds the full in-flight snapshot (S4/S2 full-frame doctrine). On send we
+// remember the highest live row id and the send time; router row ids are
+// monotonic per boot, so the first NEW row with our model + path and a start
+// time near ours IS our request — Stop cancels exactly that id.
+const PG = { busy: false, ctrl: null, inflightId: null, baselineMax: 0,
+             sentAt: 0, t0: 0, model: "", history: [], retries: 0,
+             retryTimer: null, retryCancel: false };
+
+function pgModelOptions() {
+  const sel = $("pg-model");
+  const want = sel.value || (STATE?.desired || "");
+  sel.innerHTML = (STATE?.models || []).map(m =>
+    `<option value="${esc(m.key)}" ${m.key === want ? "selected" : ""}>${m.ready ? "●" : "○"} ${esc(m.key)}</option>`).join("");
+  if (want && !sel.value) sel.value = want;
+  const m = (STATE?.models || []).find(x => x.key === sel.value);
+  $("pg-state").textContent = m
+    ? (m.ready ? `ready${m.pool_port ? " · pool :" + m.pool_port : ""}` : "cold")
+      + (STATE?.demand_load ? "" : " · demand-load off — load it from Status first")
+    : (STATE ? "" : "waiting for state…");
+}
+
+function pgAdd(role, text) {
+  const d = document.createElement("div");
+  d.className = "pg-msg pg-" + role;
+  const b = document.createElement("div");
+  b.className = "pg-bubble";
+  b.textContent = text;
+  const meta = document.createElement("div");
+  meta.className = "pg-meta muted";
+  d.append(b, meta);
+  $("pg-msgs").appendChild(d);
+  $("pg-msgs").scrollTop = $("pg-msgs").scrollHeight;
+  return { bubble: b, meta };
+}
+
+// pgClaimInflight — see the attribution note above. Runs on every inflight
+// frame (and the 1s tick, in case frames are sparse); claims at most once.
+function pgClaimInflight() {
+  if (!PG.busy || PG.inflightId || PG.retryTimer) return;
+  let best = null, bestDelta = Infinity;
+  for (const x of IF.inflight || []) {
+    const id = parseInt(x.id, 10) || 0;
+    if (id <= PG.baselineMax) continue;                 // older than our send
+    if (x.path !== "/v1/chat/completions") continue;
+    if (x.model && x.model !== PG.model) continue;
+    const start = new Date(x.start).getTime();
+    if (start < PG.sentAt - 3000 || start > PG.sentAt + 30000) continue; // clock-skew window
+    const d = Math.abs(start - PG.sentAt);
+    if (d < bestDelta) { best = x; bestDelta = d; }
+  }
+  if (best) PG.inflightId = best.id;
+}
+
+async function pgStream(r, a) {
+  const reader = r.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "", text = "", usage = null, gotContent = false;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, i).replace(/\r$/, "");
+      buf = buf.slice(i + 1);
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (data === "[DONE]") continue;
+      let j;
+      try { j = JSON.parse(data); } catch { continue; }
+      if (j.usage) usage = j.usage;                     // final chunk (include_usage)
+      const delta = j.choices?.[0]?.delta?.content;
+      if (delta) {
+        if (!gotContent) { a.bubble.textContent = ""; gotContent = true; }
+        text += delta;
+        a.bubble.textContent = text;
+        $("pg-msgs").scrollTop = $("pg-msgs").scrollHeight;
+      }
+    }
+  }
+  if (!gotContent) a.bubble.textContent = "(empty response)";
+  if (text) PG.history.push({ role: "assistant", content: text });
+  const s = (Date.now() - PG.t0) / 1000;
+  a.meta.textContent = usage
+    ? `in ${usage.prompt_tokens} · out ${usage.completion_tokens} tok (usage) · ${s.toFixed(1)}s`
+    : `no usage block upstream · ${s.toFixed(1)}s`;
+}
+
+async function pgSend(retry, modelOverride) {
+  if (PG.busy) return;
+  const model = (retry && modelOverride) ? modelOverride
+    : ($("pg-model").value || STATE?.desired || "");
+  if (!model) { flash("playground: pick a model", true); return; }
+  if (!retry) {
+    const input = $("pg-input");
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = "";
+    PG.history.push({ role: "user", content: text });
+    pgAdd("user", text);
+    PG.retries = 0;
+  }
+  const a = pgAdd("assistant", "…");
+  a.meta.textContent = "";
+
+  PG.busy = true;
+  PG.model = model;
+  PG.inflightId = null;
+  PG.retryTimer = null;
+  PG.retryCancel = false;
+  PG.t0 = PG.sentAt = Date.now();
+  PG.baselineMax = Math.max(0, ...(IF.inflight || []).map(x => parseInt(x.id, 10) || 0));
+  const ctrl = new AbortController();
+  PG.ctrl = ctrl;
+  $("pg-stop").hidden = false;
+  $("pg-send").disabled = true;
+  const done = () => { PG.busy = false; PG.ctrl = null;
+                       $("pg-stop").hidden = true; $("pg-send").disabled = false; };
+  try {
+    const r = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model,
+        messages: PG.history,
+        stream: true,
+        stream_options: { include_usage: true },  // S7: S6 rows are real
+      }),
+      signal: ctrl.signal,
+    });
+    if (!r.ok) {
+      let detail = r.status;
+      const retryAfter = parseInt(r.headers.get("Retry-After") || "0", 10) || 0;
+      try {
+        const j = JSON.parse(await r.text());
+        if (j.error && typeof j.error === "object") detail = j.error.message || detail;
+        else if (j.error) detail = j.error;
+      } catch { /* non-JSON error body — keep the status code */ }
+      // C12.6: the router answered cold and kicked a background load —
+      // wait out Retry-After and retry (up to 3), unless the operator Stops.
+      if (r.status === 503 && STATE?.demand_load && retryAfter > 0 && PG.retries < 3) {
+        PG.retries++;
+        let n = retryAfter;
+        a.bubble.textContent = `model loading — auto-retry ${PG.retries}/3 in ${n}s`;
+        PG.retryTimer = setInterval(() => {
+          n--;
+          if (n <= 0) {
+            clearInterval(PG.retryTimer); PG.retryTimer = null;
+            if (!PG.retryCancel) pgSend(true, model);   // re-arms busy/done itself
+            else done();
+            return;
+          }
+          if (a.bubble.isConnected)
+            a.bubble.textContent = `model loading — auto-retry ${PG.retries}/3 in ${n}s`;
+        }, 1000);
+        return;  // done() below is skipped: the countdown owns the finish
+      }
+      a.bubble.textContent = "⚠ " + detail;
+      if (r.status === 503 && !STATE?.demand_load)
+        a.meta.textContent = "model is cold and demand-load is off — Load it from Status";
+      return;
+    }
+    await pgStream(r, a);
+  } catch (e) {
+    if (e.name === "AbortError") {
+      const t = a.bubble.textContent;
+      a.bubble.textContent = (t && t !== "…") ? t + "\n■ stopped" : "■ stopped";
+      a.meta.textContent = "stopped — upstream request canceled (S4)";
+    } else {
+      a.bubble.textContent = "⚠ " + e.message;
+    }
+  } finally {
+    if (!PG.retryTimer) done();  // countdown path keeps busy until it fires
+  }
+}
+
+function pgStop() {
+  if (!PG.busy) return;
+  if (PG.retryTimer) {                     // still in the cold-model countdown
+    clearInterval(PG.retryTimer); PG.retryTimer = null;
+    PG.retryCancel = true;
+    PG.busy = false;
+    $("pg-stop").hidden = true; $("pg-send").disabled = false;
+    flash("playground: auto-retry canceled");
+    return;
+  }
+  // Server-side first: the row finalizes as "canceled" (not "aborted"),
+  // then the client-side abort ends the local stream.
+  if (PG.inflightId) act(`/admin/inflight/${PG.inflightId}/cancel`, undefined, "stop " + PG.inflightId);
+  if (PG.ctrl) PG.ctrl.abort();
+}
+
+$("pg-send").onclick = () => pgSend(false);
+$("pg-stop").onclick = pgStop;
+$("pg-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); pgSend(false); }
+});
+$("btn-pg-clear").onclick = () => {
+  if (PG.busy) { flash("playground: wait for the current reply to finish", true); return; }
+  PG.history.length = 0;
+  $("pg-msgs").innerHTML = "";
+};
 
 // ── logs page ───────────────────────────────────────────────────────────────
 function renderLogStreams() {
@@ -520,14 +763,18 @@ function route() {
   const h = location.hash;
   const logs = h === "#/logs";
   const act = h === "#/activity";
-  $("page-status").hidden = logs || act;
+  const pg = h === "#/playground";
+  $("page-status").hidden = logs || act || pg;
   $("page-logs").hidden = !logs;
   $("page-activity").hidden = !act;
-  $("nav-status").className = (logs || act) ? "" : "on";
+  $("page-playground").hidden = !pg;
+  $("nav-status").className = (logs || act || pg) ? "" : "on";
   $("nav-activity").className = act ? "on" : "";
+  $("nav-playground").className = pg ? "on" : "";
   $("nav-logs").className = logs ? "on" : "";
   if (logs) connectLogs();
   else if (act) { actModelOptions(); loadActivity(); startActivityPoll(); }
+  else if (pg) pgModelOptions();
   if (logES) { logES.close(); logES = null; }
 }
 window.addEventListener("hashchange", route);

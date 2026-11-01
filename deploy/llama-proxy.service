@@ -5,6 +5,7 @@ Wants=network-online.target
 
 [Service]
 WorkingDirectory=/opt/llama-proxy
+User=svc-operator
 EnvironmentFile=/opt/llama-proxy/env.d/keys
 ExecStart=/opt/llama-proxy/llama-proxy --config /opt/llama-proxy/config.yaml
 Restart=always

@@ -77,6 +77,14 @@ type Proxy struct {
 
 	// ── panel (S4): in-flight table + operator cancel ──
 	inflight *inflightTracker
+
+	// ── panel (S5): TTL auto-unload (ttl.go) ──
+	ttlMu   sync.RWMutex
+	ttlOn   bool             // runtime: feature enabled
+	ttlSecs int              // runtime: idle seconds before unload (0 = off)
+	ttlDes  bool             // runtime: desired/serving model is TTL-eligible too (default false = stays warm)
+	actMu   sync.Mutex
+	lastAct map[string]time.Time // model → last activity (request start / 2xx completion)
 }
 
 func NewProxy(cfg Config, serviceKey, upstreamKey, adminKey string) (*Proxy, error) {
@@ -107,6 +115,11 @@ func NewProxy(cfg Config, serviceKey, upstreamKey, adminKey string) (*Proxy, err
 		children:  make(map[string]*exec.Cmd),
 		cooldown:  make(map[string]time.Time),
 		swap:      SwapInfo{Phase: phaseIdle}, // zero value would be "" — RequestSwap would see it as "busy"
+		// S5: TTL runtime state initializes from config (restart resets to it).
+		ttlOn:   cfg.Proxy.TTL > 0,
+		ttlSecs: cfg.Proxy.TTL,
+		ttlDes:  cfg.Proxy.TTLDesired,
+		lastAct: map[string]time.Time{},
 	}
 	// S4: in-flight tracker — snapshot frames onto the panel bus (the bus is
 	// typed per event, so a second Subscribe picks these up; sse.go).
@@ -115,6 +128,7 @@ func NewProxy(cfg Config, serviceKey, upstreamKey, adminKey string) (*Proxy, err
 	})
 	p.refreshModels(context.Background())
 	go p.pollLoop()
+	go p.ttlSweep() // S5: idle auto-unload
 	return p, nil
 }
 
@@ -467,9 +481,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case strings.HasPrefix(path, "/admin/inflight/") && r.Method == http.MethodPost:
 			id := strings.TrimSuffix(strings.TrimPrefix(path, "/admin/inflight/"), "/cancel")
 			p.handleInflightCancel(w, id) // S4: operator abort
+		case path == "/admin/ttl" && r.Method == http.MethodPost:
+			p.handleTtlSet(w, r) // S5: runtime TTL toggle
 		default:
 			writeError(w, http.StatusNotFound, "not_found",
-				"route not allowed: /admin/ (panel UI), /admin/swap (GET/POST), /admin/swap/abort (POST), /admin/state (GET), /admin/events (GET,SSE), /admin/logs (GET,SSE), /admin/gpu (GET), /admin/pause (POST), /admin/resume (POST), /admin/models/unload (POST), /admin/inflight (GET), /admin/inflight/{id}/cancel (POST)")
+				"route not allowed: /admin/ (panel UI), /admin/swap (GET/POST), /admin/swap/abort (POST), /admin/state (GET), /admin/events (GET,SSE), /admin/logs (GET,SSE), /admin/gpu (GET), /admin/pause (POST), /admin/resume (POST), /admin/models/unload (POST), /admin/inflight (GET), /admin/inflight/{id}/cancel (POST), /admin/ttl (POST)")
 		}
 		return
 	}
@@ -613,6 +629,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string
 	defer dcancel()
 
 	id := p.inflight.Add(r, telemetryModel, dcancel)
+	p.noteActivity(telemetryModel) // S5: request start counts as activity
 	var status int
 	var respBytes int64
 	var copyErr error
@@ -704,6 +721,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string
 	if telemetryModel != "" && resp.StatusCode < 300 {
 		// Telemetry only (C12.2) — never billed. Successful responses only.
 		// User label = the key that authenticated (panel, S1).
+		p.noteActivity(telemetryModel) // S5: 2xx completion resets the idle timer
 		p.recordUsage(telemetryModel, telemetryUser, len(body)/4, int(fw.n)/4)
 	}
 }
@@ -799,6 +817,7 @@ func (p *Proxy) stateJSON() ([]byte, error) {
 		"desired":          desired,
 		"demand_load":      p.cfg.Proxy.DemandLoad,
 		"paused":           p.paused.Load(), // S3: operator pause
+		"ttl":              p.ttlSnapshot(),  // S5: runtime TTL state (resets to config on restart)
 		"cooldowns":        cool,
 		"router_upstreams": dyn,
 		"pool": map[string]any{

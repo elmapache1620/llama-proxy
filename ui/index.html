@@ -66,6 +66,7 @@
   #logbox .lproxy { color: var(--fg); }
   #logbox .lmodel { color: var(--accent); }
   #logbox .lhead { color: var(--muted); }
+input[type=number] { background:#0b0f14; border:1px solid var(--line); color:var(--fg); padding:3px 6px; border-radius:6px; font-size:12px; font-family:inherit; }
 </style>
 </head>
 <body>
@@ -141,6 +142,15 @@
     <div class="card">
       <h2>Router</h2>
       <div class="kv" id="router-kv"></div>
+    </div>
+    <div class="card">
+      <h2>ttl auto-unload <span class="muted" style="text-transform:none">— runtime only; restart resets to config.yaml</span></h2>
+      <div class="kv">
+        <div><b>idle-unload</b> <input type="checkbox" id="ttl-on"></div>
+        <div><b>after</b> <input type="number" id="ttl-sec" min="0" step="30" value="0" style="width:72px"> <span class="muted">s idle</span></div>
+        <div><b>serving model too</b> <input type="checkbox" id="ttl-des" title="unchecked (default): the desired/serving model stays warm"></div>
+        <button id="btn-ttl">apply</button>
+      </div>
     </div>
   </section>
 
@@ -330,6 +340,7 @@ function connectEvents() {
     try {
       STATE = JSON.parse(e.data);
       renderStatus();
+      renderTtl();
       renderLogStreams();
     } catch (err) { console.error("bad state frame", err); }
   });
@@ -393,6 +404,19 @@ $("model-rows").addEventListener("click", (e) => {
   if (b.dataset.act === "load") act("/admin/swap", {model: b.dataset.model}, "load " + b.dataset.model);
   else act("/admin/models/unload", {model: b.dataset.model}, "unload " + b.dataset.model);
 });
+// ── TTL auto-unload (S5) ──────────────────────────────────────────────────
+function renderTtl() {
+  if (!STATE?.ttl) return;
+  $("ttl-on").checked = !!STATE.ttl.enabled;
+  $("ttl-sec").value = STATE.ttl.seconds;
+  $("ttl-des").checked = !STATE.ttl.desired_warm;
+}
+$("btn-ttl").onclick = () => act("/admin/ttl", {
+  enabled: $("ttl-on").checked,
+  seconds: parseInt($("ttl-sec").value || "0", 10),
+  desired: $("ttl-des").checked,
+}, "ttl");
+
 $("btn-abort").onclick = () => act("/admin/swap/abort", undefined, "abort");
 $("btn-resume").onclick = () => act("/admin/resume", undefined, "resume");
 

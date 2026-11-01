@@ -113,6 +113,20 @@ func clientHost(r *http.Request) string {
 // SetStatus — the upstream response status landed (headers written).
 // No kick: the first response byte (or completion) emits the frame, and
 // Add's initial kick already made the row visible.
+// HasLiveFor — true if any tracked (not yet finalized) request belongs to
+// model. S5 TTL guard: a live generation is never "idle", no matter how long
+// it has been running.
+func (t *inflightTracker) HasLiveFor(model string) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for _, e := range t.requests {
+		if e.entry.Model == model {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *inflightTracker) SetStatus(id string, status int) {
 	t.mu.Lock()
 	if req, ok := t.requests[id]; ok {

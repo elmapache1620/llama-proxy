@@ -30,7 +30,7 @@ import (
 )
 
 // version — build label surfaced on GET /admin/state (panel, S1).
-const version = "v2.1-panel-s4"
+const version = "v2.1-panel-s5"
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)

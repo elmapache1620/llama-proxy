@@ -40,6 +40,15 @@ type ProxyConfig struct {
 	// (the panel browser is NOT — D3 correction). Unreachable → the GPU row
 	// degrades to "unavailable"; nothing else is affected.
 	DcgmURL string `yaml:"dcgm_url"`
+	// ── panel (S5): TTL auto-unload ──
+	// TTL — idle seconds before an eligible loaded model unloads itself
+	// (frees VRAM). 0 = feature OFF (default, A2). Runtime state initializes
+	// from this and resets to it on restart; POST /admin/ttl overrides for
+	// the session.
+	TTL int `yaml:"ttl"`
+	// TTLDesired — when true, the desired/serving model is TTL-eligible too.
+	// Default false: the serving model stays warm.
+	TTLDesired bool `yaml:"ttl_desired"`
 }
 
 // ModelConfig — one model the router can route to.
@@ -52,8 +61,12 @@ type ModelConfig struct {
 	Revision      string   `yaml:"revision"`        // C5.3 (informational here; the pin lives in ops/serve-*.sh)
 	CostPer1M     float64  `yaml:"cost_per_1m"`     // telemetry-only, never billed
 	OutCostPer1M  float64  `yaml:"out_cost_per_1m"` // telemetry-only, never billed
-	Cmd           string   `yaml:"cmd"`             // v2 lazy-start lane: shell command that starts this model's vLLM session; {port} is replaced with the assigned pool port. Ignored in v1 deployments (no cmd configured).
-	CmdDir        string   `yaml:"cmd_dir"`         // working directory for cmd (default: router's cwd)
+	Cmd      string   `yaml:"cmd"`             // v2 lazy-start lane: shell command that starts this model's vLLM session; {port} is replaced with the assigned pool port. Ignored in v1 deployments (no cmd configured).
+	CmdDir   string   `yaml:"cmd_dir"`         // working directory for cmd (default: router's cwd)
+	// TTL — per-model override of proxy.ttl (llama-swap convention):
+	// absent = inherit proxy.ttl; 0 = never (this model is TTL-immune);
+	// >0 = unload after this many idle seconds.
+	TTL *int `yaml:"ttl"`
 }
 
 type Config struct {
@@ -139,6 +152,9 @@ func loadConfig(path string) (Config, error) {
 		if m.Upstream == "" && m.Cmd == "" {
 			return Config{}, fmt.Errorf("model %q: needs 'upstream' (v1) or 'cmd' (v2)", name)
 		}
+		if m.TTL != nil && *m.TTL < 0 {
+			return Config{}, fmt.Errorf("model %q: ttl must be >= 0 (0 = never, absent = inherit proxy.ttl)", name)
+		}
 		if m.Cmd != "" {
 			log.Printf("config: model %q has cmd (v2 lazy-start lane) — router may start it on a pool port", name)
 		}
@@ -156,6 +172,7 @@ func loadConfig(path string) (Config, error) {
 			OutCostPer1M:  m.OutCostPer1M,
 			Cmd:           m.Cmd,
 			CmdDir:        m.CmdDir,
+			TTL:           m.TTL,
 		}
 	}
 	return cfg, nil

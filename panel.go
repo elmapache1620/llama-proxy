@@ -221,3 +221,25 @@ func (p *Proxy) handleInflightCancel(w http.ResponseWriter, id string) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"ok": true, "id": id})
 }
+
+// handleTtlSet — POST /admin/ttl (admin key): runtime TTL toggle. Partial
+// update: omitted fields keep their current value. Session-scoped — a
+// router restart restores the config.yaml values (the UI tooltip says so).
+func (p *Proxy) handleTtlSet(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled *bool `json:"enabled"`
+		Seconds *int  `json:"seconds"`
+		Desired *bool `json:"desired"` // true → the serving model is unloader-eligible too
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if req.Seconds != nil && *req.Seconds < 0 {
+		writeError(w, http.StatusBadRequest, "bad_request", "seconds must be >= 0")
+		return
+	}
+	p.ttlSet(req.Enabled, req.Seconds, req.Desired)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "ttl": p.ttlSnapshot()})
+}

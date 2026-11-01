@@ -34,6 +34,12 @@ type ProxyConfig struct {
 	SwapCooldown int    `yaml:"swap_cooldown"` // seconds; after a FAILED load of model M, do not retry M for this long
 	StopCmd      string `yaml:"stop_cmd"`      // template run to stop the OLD model's session ({port} = its listener port); REQUIRED for sequenced swaps on one GPU
 	StopTimeout  int    `yaml:"stop_timeout"`  // seconds allowed for stop_cmd (must cover the script's TERM grace)
+	// ── panel (S3): GPU row source ──
+	// DcgmURL — Prometheus endpoint of dcgm-exporter. The router is
+	// co-located with the GPU (inferencehost), so loopback works regardless of ufw
+	// (the panel browser is NOT — D3 correction). Unreachable → the GPU row
+	// degrades to "unavailable"; nothing else is affected.
+	DcgmURL string `yaml:"dcgm_url"`
 }
 
 // ModelConfig — one model the router can route to.
@@ -105,6 +111,9 @@ func loadConfig(path string) (Config, error) {
 	}
 	if cfg.Proxy.StopTimeout == 0 {
 		cfg.Proxy.StopTimeout = 150
+	}
+	if cfg.Proxy.DcgmURL == "" {
+		cfg.Proxy.DcgmURL = "http://127.0.0.1:9400/metrics"
 	}
 	if len(cfg.Models) == 0 {
 		return Config{}, fmt.Errorf("no models configured")

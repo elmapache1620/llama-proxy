@@ -193,7 +193,7 @@ check "S1-01 state 200 (admin key)"    "200" "$(curl -s -o /dev/null -w '%{http_
 STATE="$(curl -s -H "$ADMIN" "$ROUTER/admin/state")"
 check "S1-01b state has models+pool"   '"in_use"' "$STATE"
 check "S1-01c state uptime+version"    '"uptime_s"' "$STATE"
-check "S1-01d state version label"     "v2.1-panel-s1" "$STATE"
+check "S1-01d state version label"     "v2.1-panel-s3" "$STATE"
 check "S1-02 state 401 service key"    "401" "$(curl -s -o /dev/null -w '%{http_code}' -H "$KEY" "$ROUTER/admin/state")"
 check "S1-03 state 401 no key"         "401" "$(curl -s -o /dev/null -w '%{http_code}' "$ROUTER/admin/state")"
 check "S1-04 admin key on /v1/models"  "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$ADMIN" "$ROUTER/v1/models")"
@@ -227,6 +227,49 @@ check "S2-05 model-b log backlog" "fake-upstream: model-b ready" "$LOGM"
 check "S2-06 unknown log stream 404" "404" "$(curl -s -o /dev/null -w '%{http_code}' -H "$ADMIN" "$ROUTER/admin/logs?stream=nope")"
 LOGLIVE="$(timeout 3 curl -s -N -H "$ADMIN" "$ROUTER/admin/logs?stream=proxy&no_history=1" | head -c 4000)"
 check "S2-07 live proxy log (no_history)" "models poll" "$LOGLIVE"
+
+# ── S3: UI shell + controls (panel) ─────────────────────────────────────────
+# Basic auth (the browser trick): password = admin key, username arbitrary.
+check "S3-01 GET /admin/ no creds → 401" "401" "$(curl -s -o /dev/null -w '%{http_code}' "$ROUTER/admin/")"
+WAW="$(curl -s -D - -o /dev/null "$ROUTER/admin/" | grep -ci 'WWW-Authenticate: Basic' || true)"
+check "S3-01b 401 carries WWW-Authenticate: Basic" "1" "$WAW"
+check "S3-02 GET /admin/ Basic key → 200 HTML" "llama-proxy" "$(curl -s --user admin:"$FAKE_ADMIN_KEY" "$ROUTER/admin/")"
+check "S3-03 GET /admin/ wrong Basic → 401" "401" "$(curl -s -o /dev/null -w '%{http_code}' --user admin:wrong "$ROUTER/admin/")"
+check "S3-04 /admin/state via Basic" '"models"' "$(curl -s --user a:"$FAKE_ADMIN_KEY" "$ROUTER/admin/state")"
+EV2="$(timeout 2 curl -s -N --user a:"$FAKE_ADMIN_KEY" "$ROUTER/admin/events" | head -c 2000)"
+check "S3-05 SSE via Basic" "event: state" "$EV2"
+# GPU: no dcgm on this box → graceful unavailable (real dcgm check in verify-remote)
+GPU="$(curl -s -H "$ADMIN" "$ROUTER/admin/gpu")"
+check "S3-06 gpu graceful unavailable (no dcgm)" '"available":false' "$GPU"
+# Pause: inference fast-503, demand-load suppressed; MANUAL swap still works.
+curl -s -o /dev/null -X POST -H "$ADMIN" "$ROUTER/admin/pause"
+STATE="$(curl -s -H "$ADMIN" "$ROUTER/admin/state")"
+check "S3-07 paused=true" '"paused":true' "$STATE"
+check "S3-08 chat while paused → 503" "503" "$(curl -s -o /dev/null -w '%{http_code}' -H "$KEY" -H 'Content-Type: application/json' -d '{"model":"model-b"}' "$ROUTER/v1/chat/completions")"
+curl -s -o /dev/null -H "$KEY" -H 'Content-Type: application/json' -d '{"model":"model-a"}' "$ROUTER/v1/chat/completions"
+sleep 1
+STATE="$(curl -s -H "$ADMIN" "$ROUTER/admin/state")"
+check "S3-09 demand-load suppressed while paused" '"phase":"idle"' "$STATE"
+check "S3-10 manual swap while paused → 202" "202" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$ADMIN" -H 'Content-Type: application/json' -d '{"model":"model-c"}' "$ROUTER/admin/swap")"
+sleep 2
+curl -s -o /dev/null -X POST -H "$ADMIN" "$ROUTER/admin/resume"
+STATE="$(curl -s -H "$ADMIN" "$ROUTER/admin/state")"
+check "S3-11 resumed (paused=false)" '"paused":false' "$STATE"
+check "S3-11b chat after resume → 200" "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$KEY" -H 'Content-Type: application/json' -d '{"model":"model-b"}' "$ROUTER/v1/chat/completions")"
+# Unload router-owned (model-b on pool :15900): ready=false + port released,
+# then RE-LOAD it to restore state for the downstream V2-17/V2-18 checks.
+UL="$(curl -s -X POST -H "$ADMIN" -H 'Content-Type: application/json' -d '{"model":"model-b"}' "$ROUTER/admin/models/unload")"
+sleep 1
+STATE="$(curl -s -H "$ADMIN" "$ROUTER/admin/state")"
+check "S3-12 unload → ready=false" '"key":"model-b","ready":false' "$STATE"
+check "S3-13 unload → pool port released" '"in_use":[]' "$STATE"
+check "S3-14 re-load model-b (state restore)" "202" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$ADMIN" -H 'Content-Type: application/json' -d '{"model":"model-b"}' "$ROUTER/admin/swap")"
+for i in $(seq 1 30); do
+  STATE="$(curl -s -H "$ADMIN" "$ROUTER/admin/state")"
+  echo "$STATE" | grep -q '"key":"model-b","ready":true' && break
+  sleep 1
+done
+check "S3-14b model-b ready again (pool :15900)" '"pool_port":15900' "$STATE"
 
 # ── V2-11/12: error paths ───────────────────────────────────────────────────
 check "V2-11 no-cmd model → 400"  "400" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$ADMIN" -H 'Content-Type: application/json' -d '{"model":"model-e"}' "$ROUTER/admin/swap")"

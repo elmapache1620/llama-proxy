@@ -341,6 +341,9 @@ func (p *Proxy) maybeDemandLoad(model string) {
 	if !p.cfg.Proxy.DemandLoad {
 		return
 	}
+	if p.paused.Load() {
+		return // S3: pause suppresses demand-load (manual swaps still work)
+	}
 	m, ok := p.cfg.Models[model]
 	if !ok || m.Cmd == "" {
 		return

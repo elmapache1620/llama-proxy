@@ -30,10 +30,21 @@ check "served name" yes "$(grep -q '"model":"qwen3.8-27b"' /tmp/verify-stream.tx
 if [ -n "${ADMINKEY:-}" ]; then
   AUTHA="Authorization: Bearer $ADMINKEY"
   check "S1 state 200 admin key"   200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/admin/state)"
-  check "S1 state 401 service key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ***" $ROUTER/admin/state)"
+  check "S1 state 401 service key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KEY" $ROUTER/admin/state)"
   check "S1 models 200 admin key"  200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/v1/models)"
+  check "S1 state version label"   v2.1-panel-s3 "$(curl -s -H "$AUTHA" $ROUTER/admin/state | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null)"
+  # ── S3: panel UI + controls (Basic auth: password = admin key) ─────────
+  check "S3 panel 401 no creds"    401 "$(curl -s -o /dev/null -w '%{http_code}' $ROUTER/admin/)"
+  check "S3 panel 200 Basic key"   200 "$(curl -s -o /dev/null -w '%{http_code}' --user admin:"$ADMINKEY" $ROUTER/admin/)"
+  check "S3 panel HTML"            llama-proxy "$(curl -s --user admin:"$ADMINKEY" $ROUTER/admin/ | grep -c llama-proxy >/dev/null && echo llama-proxy)"
+  check "S3 state via Basic"       models "$(curl -s --user a:"$ADMINKEY" $ROUTER/admin/state | grep -c '"models"' >/dev/null && echo models)"
+  EV="$(timeout 2 curl -s -N --user a:"$ADMINKEY" $ROUTER/admin/events | head -c 2000)"
+  check "S3 events SSE frame"      yes "$(echo "$EV" | grep -q 'event: state' && echo yes)"
+  check "S3 gpu 200"               200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/admin/gpu)"
+  # dcgm should be live on inferencehost (router-side loopback scrape, D3):
+  check "S3 gpu available (dcgm up)" true "$(curl -s -H "$AUTHA" $ROUTER/admin/gpu | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["available"]).lower())' 2>/dev/null)"
 else
-  echo "      (ADMINKEY not set — S1 dual-key checks skipped)"
+  echo "      (ADMINKEY not set — S1/S3 panel checks skipped)"
 fi
 
 echo "=== $pass pass, $fail fail ==="

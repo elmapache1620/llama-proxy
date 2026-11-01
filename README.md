@@ -122,8 +122,8 @@ The binary is a build artifact — it is gitignored and never committed.
 ## Run
 
 ```sh
-export LLAMA_PROXY_SERVICE_KEY=*** rand -hex 32)
-export VLLM_API_KEY=*** rand -hex 32)
+export LLAMA_PROXY_SERVICE_KEY=***$(openssl rand -hex 32)
+export VLLM_API_KEY=***$(openssl rand -hex 32)
 ./llama-proxy --config ./config.yaml
 ```
 
@@ -153,7 +153,7 @@ once the `--served-model-name` contract flag is in effect.
 umask 077 && [ -f .devkey ] || openssl rand -hex 16 > .devkey
 LLAMA_PROXY_LISTEN=127.0.0.1:18080 \
 VLLM_UPSTREAM_BASE=http://<ROUTER_HOST>:8000 \
-LLAMA_PROXY_SERVICE_KEY="$(cat .devkey)" VLLM_API_KEY=*** .devkey)" \
+LLAMA_PROXY_SERVICE_KEY="$(cat .devkey)" VLLM_API_KEY=***$(openssl .devkey)" \
   ./llama-proxy --config ./config.yaml &
 bash tests/run-local-tests.sh   # defaults to ROUTER=http://127.0.0.1:18080
 ```

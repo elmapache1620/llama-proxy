@@ -69,6 +69,11 @@ type Proxy struct {
 	children map[string]*exec.Cmd // model → router-owned session process
 	cooldown map[string]time.Time // model → earliest retry after a failed load
 	closed   atomic.Bool          // set on shutdown; runSwap bails and cleans up
+
+	// paused (panel, S3): operator pause — inference routes answer fast 503
+	// and demand-load is suppressed; MANUAL swaps still work (maintenance
+	// window). In-flight requests run to completion.
+	paused atomic.Bool
 }
 
 func NewProxy(cfg Config, serviceKey, upstreamKey, adminKey string) (*Proxy, error) {
@@ -380,21 +385,39 @@ func (p *Proxy) authCheck(w http.ResponseWriter, r *http.Request) (bool, string)
 	return false, ""
 }
 
-// adminCheck — /admin/* routes: ADMIN key only. 404 (not 401) when the admin
-// key is unset: the panel simply does not exist yet on this deployment.
+// adminToken — the admin key from either credential shape:
+//   - Bearer <admin key> (terminal / curl / portal-tooling)
+//   - Basic <anything>:<admin key> (browser — the panel dialog trick, S3:
+//     EventSource/fetch can't set headers, but the browser reuses the
+//     Basic credentials it was prompted for on the same origin)
+func adminToken(r *http.Request) (string, bool) {
+	if tok, ok := bearerToken(r); ok {
+		return tok, true
+	}
+	if _, pass, ok := r.BasicAuth(); ok {
+		return pass, true
+	}
+	return "", false
+}
+
+// adminCheck — /admin/* routes: ADMIN key only (Bearer or Basic password).
+// 404 (not 401) when the admin key is unset: the panel simply does not exist
+// yet on this deployment. The 401 carries WWW-Authenticate so browsers show
+// the password dialog (password = admin key).
 func (p *Proxy) adminCheck(w http.ResponseWriter, r *http.Request) bool {
 	if p.adminKey == "" {
 		writeError(w, http.StatusNotFound, "not_found",
 			"admin panel disabled (admin key not configured)")
 		return false
 	}
-	tok, ok := bearerToken(r)
-	if !ok || subtle.ConstantTimeCompare([]byte(tok), []byte(p.adminKey)) != 1 {
-		writeError(w, http.StatusUnauthorized, "authentication_error",
-			"admin key required on /admin/* routes")
-		return false
+	tok, ok := adminToken(r)
+	if ok && subtle.ConstantTimeCompare([]byte(tok), []byte(p.adminKey)) == 1 {
+		return true
 	}
-	return true
+	w.Header().Set("WWW-Authenticate", `Basic realm="llama-proxy admin"`)
+	writeError(w, http.StatusUnauthorized, "authentication_error",
+		"admin key required (Bearer token, or Basic password)")
+	return false
 }
 
 // ── routing (C12.4: exact allowlist; upstream URL built from config) ────────
@@ -421,9 +444,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.handleEvents(w, r) // S2: SSE state snapshots
 		case path == "/admin/logs" && r.Method == http.MethodGet:
 			p.handleLogs(w, r) // S2: SSE log streams
+		case (path == "/admin/" || path == "/admin") && r.Method == http.MethodGet:
+			p.handleUI(w) // S3: the panel itself
+		case path == "/admin/gpu" && r.Method == http.MethodGet:
+			p.handleGpu(w) // S3: dcgm loopback scrape
+		case path == "/admin/pause" && r.Method == http.MethodPost:
+			p.handlePauseResume(w, true)
+		case path == "/admin/resume" && r.Method == http.MethodPost:
+			p.handlePauseResume(w, false)
+		case path == "/admin/models/unload" && r.Method == http.MethodPost:
+			p.handleUnload(w, r)
 		default:
 			writeError(w, http.StatusNotFound, "not_found",
-				"route not allowed: /admin/swap (GET/POST), /admin/swap/abort (POST), /admin/state (GET), /admin/events (GET,SSE), /admin/logs (GET,SSE)")
+				"route not allowed: /admin/ (panel UI), /admin/swap (GET/POST), /admin/swap/abort (POST), /admin/state (GET), /admin/events (GET,SSE), /admin/logs (GET,SSE), /admin/gpu (GET), /admin/pause (POST), /admin/resume (POST), /admin/models/unload (POST)")
 		}
 		return
 	}
@@ -455,6 +488,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // forwardModelRoute — POST routes whose body carries the model (chat,
 // tokenize). telemetryUser = fingerprint of the key that authenticated.
 func (p *Proxy) forwardModelRoute(w http.ResponseWriter, r *http.Request, targetPath, telemetryUser string) {
+	// S3: operator pause — no forwarding, no demand-load; fast 503 so the
+	// portal (or the owner's direct call) gets a clean, fast answer.
+	if p.paused.Load() {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", p.cfg.Proxy.RetryAfter))
+		writeError(w, http.StatusServiceUnavailable, "router_paused",
+			"router is paused — resume from the admin panel (POST /admin/resume)")
+		return
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, p.cfg.Proxy.MaxBodyBytes))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "unreadable or oversized request body")
@@ -686,7 +727,7 @@ func (p *Proxy) stateJSON() ([]byte, error) {
 		},
 		"desired":          desired,
 		"demand_load":      p.cfg.Proxy.DemandLoad,
-		"paused":           false, // S3: pause/resume
+		"paused":           p.paused.Load(), // S3: operator pause
 		"cooldowns":        cool,
 		"router_upstreams": dyn,
 		"pool": map[string]any{

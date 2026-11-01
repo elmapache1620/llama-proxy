@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llama-proxy</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --border: #30363d;
+    --fg: #c9d1d9; --muted: #8b949e; --green: #3fb950;
+    --red: #f85149; --amber: #d29922; --accent: #58a6ff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; gap: 14px;
+           padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border); }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  header .ver { color: var(--muted); font-size: 12px; }
+  nav { margin-left: auto; display: flex; gap: 4px; }
+  nav a { color: var(--muted); text-decoration: none; padding: 4px 12px;
+          border-radius: 6px; font-size: 13px; }
+  nav a.on { color: var(--fg); background: var(--border); }
+  main { padding: 14px 16px; max-width: 1200px; margin: 0 auto; }
+  .banner { padding: 10px 14px; border-radius: 8px; margin-bottom: 12px;
+            border: 1px solid var(--border); background: var(--panel); }
+  .banner.paused { border-color: var(--red); background: #2d1214; }
+  .banner.busy { border-color: var(--amber); background: #251d0e; }
+  .banner .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .banner .err { color: var(--red); font-family: ui-monospace, monospace; font-size: 12px;
+                 word-break: break-all; max-height: 72px; overflow: auto; width: 100%; }
+  .card { border: 1px solid var(--border); border-radius: 8px; background: var(--panel);
+          margin-bottom: 12px; }
+  .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em;
+             color: var(--muted); margin: 0; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 12px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  tr:last-child td { border-bottom: none; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+         background: var(--muted); margin-right: 7px; }
+  .dot.ready { background: var(--green); box-shadow: 0 0 6px var(--green); }
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
+  .muted { color: var(--muted); }
+  button { background: var(--border); color: var(--fg); border: 0; border-radius: 6px;
+           padding: 4px 12px; font-size: 12px; cursor: pointer; }
+  button:hover { filter: brightness(1.2); }
+  button.danger { background: #3d1518; color: var(--red); }
+  button.warn { background: #2d1d0e; color: var(--amber); }
+  button:disabled { opacity: .45; cursor: default; }
+  .kv { display: flex; gap: 24px; flex-wrap: wrap; padding: 8px 12px; font-size: 13px; }
+  .kv div b { color: var(--muted); font-weight: 500; margin-right: 6px; }
+  #flash { position: fixed; bottom: 14px; right: 14px; padding: 10px 14px; border-radius: 8px;
+           background: var(--panel); border: 1px solid var(--accent); font-size: 13px;
+           max-width: 480px; opacity: 0; transition: opacity .25s; pointer-events: none;
+           font-family: ui-monospace, monospace; }
+  #flash.show { opacity: 1; }
+  #flash.err { border-color: var(--red); color: var(--red); }
+  .logbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 8px 12px;
+            border-bottom: 1px solid var(--border); font-size: 13px; }
+  .logbar label { display: flex; gap: 5px; align-items: center; cursor: pointer; color: var(--muted); }
+  .logbar label:has(input:checked) { color: var(--fg); }
+  #logbox { margin: 0; padding: 10px 12px; height: calc(100vh - 220px); overflow: auto;
+            background: #010409; font-family: ui-monospace, "SF Mono", Menlo, monospace;
+            font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+  #logbox .lproxy { color: var(--fg); }
+  #logbox .lmodel { color: var(--accent); }
+  #logbox .lhead { color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>llama-proxy</h1>
+  <span class="ver" id="ver"></span>
+  <span class="muted" id="uptime" style="font-size:12px"></span>
+  <nav>
+    <a href="#/status" id="nav-status">Status</a>
+    <a href="#/logs" id="nav-logs">Logs</a>
+  </nav>
+</header>
+
+<main>
+  <section id="page-status">
+    <div class="banner" id="pause-banner" hidden>
+      <div class="row">
+        <b style="color:var(--red)">⏸ PAUSED</b>
+        <span class="muted">inference returns fast 503 · demand-load off · manual swaps still allowed · in-flight requests run to completion</span>
+        <button id="btn-resume" style="margin-left:auto">Resume</button>
+      </div>
+    </div>
+    <div class="banner" id="swap-banner">
+      <div class="row">
+        <span>swap:</span><b id="sw-phase" class="mono">idle</b>
+        <span id="sw-model" class="mono"></span>
+        <span id="sw-port" class="muted mono"></span>
+        <span id="sw-elapsed" class="muted"></span>
+        <span id="sw-last" class="muted" style="font-size:12px"></span>
+        <button id="btn-abort" class="danger" hidden style="margin-left:auto">Abort load</button>
+      </div>
+      <div class="err" id="sw-error" hidden></div>
+    </div>
+
+    <div class="card">
+      <h2>Models</h2>
+      <table>
+        <thead><tr>
+          <th></th><th>model</th><th>base</th><th>pid</th><th>max ctx</th><th>aliases</th><th style="text-align:right">controls</th>
+        </tr></thead>
+        <tbody id="model-rows"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>GPU <span class="muted" style="text-transform:none">(dcgm, 5s poll)</span></h2>
+      <div id="gpu" class="kv muted">loading…</div>
+    </div>
+
+    <div class="card">
+      <h2>Router</h2>
+      <div class="kv" id="router-kv"></div>
+    </div>
+  </section>
+
+  <section id="page-logs" hidden>
+    <div class="card">
+      <h2>Live logs <span class="muted" style="text-transform:none">— 100KB backlog per stream, then live</span></h2>
+      <div class="logbar">
+        <span id="log-streams"></span>
+        <button id="btn-clear" style="margin-left:auto">Clear</button>
+        <label>auto-scroll <input type="checkbox" id="autoscroll" checked></label>
+      </div>
+      <pre id="logbox"></pre>
+    </div>
+  </section>
+</main>
+<div id="flash"></div>
+
+<script>
+"use strict";
+// llama-proxy panel — single file, no framework, no CDN.
+// Auth: the browser's Basic credentials (password = admin key) from the page
+// load are reused automatically for every same-origin fetch/EventSource.
+
+const $ = (id) => document.getElementById(id);
+let STATE = null;          // latest /admin/state snapshot
+let logES = null;          // logs EventSource (re-created on stream change)
+const logLines = [];       // capped line buffer
+const LOG_MAX = 4000;
+
+// ── helpers ─────────────────────────────────────────────────────────────────
+function flash(msg, isErr) {
+  const f = $("flash");
+  f.textContent = msg;
+  f.className = "show" + (isErr ? " err" : "");
+  clearTimeout(flash._t);
+  flash._t = setTimeout(() => f.className = "", 5000);
+}
+async function act(url, body, label) {
+  try {
+    const r = await fetch(url, body === undefined ? {method: "POST"} :
+      {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    const t = await r.text();
+    let msg;
+    try { msg = JSON.parse(t); } catch { msg = t; }
+    if (!r.ok) flash(`${label}: ${r.status} ${typeof msg === "string" ? msg : JSON.stringify(msg)}`, true);
+    else flash(`${label}: ok`);
+  } catch (e) {
+    flash(`${label}: ${e.message}`, true);
+  }
+}
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const fmtDur = (s) => s >= 60 ? Math.floor(s/60) + "m" + Math.round(s%60) + "s" : s.toFixed(1) + "s";
+const fmtMB = (mb) => mb >= 1024 ? (mb/1024).toFixed(1) + " GB" : mb + " MB";
+
+// ── status rendering ────────────────────────────────────────────────────────
+function renderStatus() {
+  if (!STATE) return;
+  $("ver").textContent = STATE.version || "";
+  $("uptime").textContent = "up " + fmtDur(STATE.uptime_s || 0);
+
+  // pause banner
+  $("pause-banner").hidden = !STATE.paused;
+  if (STATE.paused) $("swap-banner").className = "banner";
+
+  // swap banner
+  const sw = STATE.swap || {};
+  $("sw-phase").textContent = sw.phase || "idle";
+  $("sw-phase").style.color = (sw.phase === "idle") ? "" : "var(--amber)";
+  $("sw-model").textContent = sw.model ? sw.model : "";
+  $("sw-port").textContent = sw.port ? (":") : "";
+  if (sw.started_at && sw.phase !== "idle") {
+    $("sw-elapsed").textContent = "elapsed " +
+      Math.max(0, (Date.now() - new Date(sw.started_at).getTime()) / 1000).toFixed(0) + "s";
+  } else $("sw-elapsed").textContent = "";
+  $("btn-abort").hidden = (sw.phase === "idle");
+  if (sw.last_error) {
+    $("sw-error").hidden = false;
+    $("sw-error").textContent = (sw.last_model || "") + ": " + sw.last_error;
+  } else {
+    $("sw-error").hidden = true;
+    $("sw-error").textContent = "";
+  }
+  $("sw-last").textContent = sw.last_model
+    ? `last: ${sw.last_model} ${sw.last_finished_at ? "· " + new Date(sw.last_finished_at).toLocaleTimeString() : ""} ${sw.last_duration_seconds ? "· " + fmtDur(sw.last_duration_seconds) : ""}`
+    : "";
+
+  // model rows
+  const rows = (STATE.models || []).map(m => {
+    const base = m.base ? `${m.base_kind || "?"} ${m.base}` : (m.pool_port ? `pool :${m.pool_port}` : "—");
+    const port = m.pool_port ? ` :${m.pool_port}` : "";
+    return `<tr>
+      <td><span class="dot ${m.ready ? "ready" : ""}"></span></td>
+      <td class="mono">${esc(m.key)}</td>
+      <td class="mono">${esc(base)}${m.ready ? port : ""}</td>
+      <td class="mono muted">${m.pid ? "#" + esc(m.pid) : ""}</td>
+      <td class="mono">${m.max_model_len ? (m.max_model_len/1024) + "k" : ""}</td>
+      <td class="muted mono">${esc((m.aliases || []).join(", "))}</td>
+      <td style="text-align:right; white-space:nowrap">
+        <button data-act="load" data-model="${esc(m.key)}">Load</button>
+        <button data-act="unload" data-model="${esc(m.key)}" class="warn" ${m.ready ? "" : "disabled"}>Unload</button>
+      </td>
+    </tr>`;
+  }).join("");
+  $("model-rows").innerHTML = rows;
+
+  // router card
+  const pool = STATE.pool || {};
+  const cds = STATE.cooldowns || {};
+  const cdStr = Object.entries(cds).map(([k, v]) => `${k} → ${new Date(v).toLocaleTimeString()}`).join(" · ");
+  $("router-kv").innerHTML = `
+    <div><b>desired</b><span class="mono">${esc(STATE.desired || "—")}</span></div>
+    <div><b>demand_load</b>${STATE.demand_load ? "on" : "off"}</div>
+    <div><b>pool</b><span class="mono">:${pool.start}–:${pool.start + pool.max - 1} · in use [${(pool.in_use||[]).join(", ")}] · free ${pool.free ?? "?"}</span></div>
+    <div><b>cooldowns</b><span class="mono muted">${cdStr || "none"}</span></div>
+    <div><b>router sessions</b><span class="mono muted">${esc(Object.entries(STATE.router_upstreams || {}).map(([k, v]) => k + "→" + (v || "").replace(/^http:\/\/127\.0\.0\.1:/, ":")).join(" · ") || "none")}</span></div>`;
+}
+
+// 1s tick for the swap elapsed counter (state events are sparse).
+setInterval(() => { if (STATE && STATE.swap && STATE.swap.phase !== "idle") renderStatus(); }, 1000);
+
+// ── GPU row (router-side dcgm scrape, 5s poll) ──────────────────────────────
+async function pollGpu() {
+  try {
+    const r = await fetch("/admin/gpu");
+    const g = await r.json();
+    if (!g.available) {
+      $("gpu").className = "kv muted";
+      $("gpu").innerHTML = `<span>unavailable — ${esc(g.note || "dcgm unreachable")}</span>`;
+      return;
+    }
+    $("gpu").className = "kv";
+    $("gpu").innerHTML = (g.gpus || []).map(x => `
+      <div><b>GPU ${x.id}</b>
+        <span class="mono">${x.util_pct}% util · ${fmtMB(x.mem_used_mb)}/${fmtMB(x.mem_used_mb + x.mem_free_mb)} · ${x.temp_c}°C · ${x.power_w.toFixed(0)}W</span>
+      </div>`).join("") || '<span class="muted">no GPU reported</span>';
+  } catch {
+    $("gpu").className = "kv muted";
+    $("gpu").innerHTML = "<span>gpu poll failed</span>";
+  }
+}
+setInterval(pollGpu, 5000);
+pollGpu();
+
+// ── state SSE (bootstrap frame + snapshots) ─────────────────────────────────
+function connectEvents() {
+  const es = new EventSource("/admin/events");
+  es.addEventListener("state", (e) => {
+    try {
+      STATE = JSON.parse(e.data);
+      renderStatus();
+      renderLogStreams();
+    } catch (err) { console.error("bad state frame", err); }
+  });
+  es.onerror = () => {
+    // EventSource auto-reconnects; surface briefly if the auth died.
+    if (es.readyState === EventSource.CLOSED) flash("state stream closed — check admin key", true);
+  };
+}
+
+// ── logs page ───────────────────────────────────────────────────────────────
+function renderLogStreams() {
+  const box = $("log-streams");
+  const cur = [...box.querySelectorAll("input")].filter(i => i.checked).map(i => i.value);
+  box.innerHTML = `<label><input type="checkbox" value="proxy" ${cur.includes("proxy") || !box.children.length ? "checked" : ""}>proxy</label>` +
+    (STATE?.models || []).map(m =>
+      `<label><input type="checkbox" value="${esc(m.key)}" ${cur.includes(m.key) ? "checked" : ""}>${esc(m.key)}</label>`).join("");
+  box.querySelectorAll("input").forEach(i => i.onchange = () => connectLogs());
+  if (location.hash === "#/logs") connectLogs();
+}
+
+function connectLogs() {
+  if (location.hash !== "#/logs") return;
+  if (logES) { logES.close(); logES = null; }
+  const streams = [...document.querySelectorAll("#log-streams input:checked")].map(i => i.value);
+  if (!streams.length) return;
+  const q = streams.map(s => "stream=" + encodeURIComponent(s)).join("&");
+  logES = new EventSource("/admin/logs?" + q);
+  for (const s of streams) {
+    logES.addEventListener(s, (e) => {
+      try {
+        const f = JSON.parse(e.data);
+        for (const line of String(f.t).split("\n")) {
+          if (!line) continue;
+          logLines.push(`<span class="${s === "proxy" ? "lproxy" : "lmodel"}">[${esc(s)}] ${esc(line)}</span>`);
+        }
+        if (logLines.length > LOG_MAX) logLines.splice(0, logLines.length - LOG_MAX);
+        paintLog();
+      } catch (err) { console.error("bad log frame", err); }
+    });
+  }
+  logES.onerror = () => {
+    if (logES && logES.readyState === EventSource.CLOSED) flash("log stream closed — check admin key", true);
+  };
+}
+function paintLog() {
+  const box = $("logbox");
+  box.innerHTML = logLines.join("\n");
+  if ($("autoscroll").checked) box.scrollTop = box.scrollHeight;
+}
+
+// ── actions ─────────────────────────────────────────────────────────────────
+$("model-rows").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-act]");
+  if (!b) return;
+  if (b.dataset.act === "load") act("/admin/swap", {model: b.dataset.model}, "load " + b.dataset.model);
+  else act("/admin/models/unload", {model: b.dataset.model}, "unload " + b.dataset.model);
+});
+$("btn-abort").onclick = () => act("/admin/swap/abort", undefined, "abort");
+$("btn-resume").onclick = () => act("/admin/resume", undefined, "resume");
+
+// pause button — lives in the Router card; simpler: keybind-free button next to banner
+const pauseBtn = document.createElement("button");
+pauseBtn.className = "warn";
+pauseBtn.textContent = "Pause";
+pauseBtn.onclick = () => act(STATE?.paused ? "/admin/resume" : "/admin/pause", undefined, STATE?.paused ? "resume" : "pause");
+document.querySelector("#swap-banner .row").prepend(pauseBtn);
+setInterval(() => { pauseBtn.textContent = STATE?.paused ? "Resume" : "Pause"; }, 500);
+
+$("btn-clear").onclick = () => { logLines.length = 0; paintLog(); };
+
+// ── hash routing ────────────────────────────────────────────────────────────
+function route() {
+  const logs = location.hash === "#/logs";
+  $("page-status").hidden = logs;
+  $("page-logs").hidden = !logs;
+  $("nav-status").className = logs ? "" : "on";
+  $("nav-logs").className = logs ? "on" : "";
+  if (logs) connectLogs();
+  else if (logES) { logES.close(); logES = null; }
+}
+window.addEventListener("hashchange", route);
+route();
+connectEvents();
+</script>
+</body>
+</html>

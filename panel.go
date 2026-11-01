@@ -1,8 +1,11 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"sort"
 	"strings"
 
@@ -82,4 +85,96 @@ func (p *Proxy) logStreamNames() string {
 	}
 	sort.Strings(names)
 	return strings.Join(names, ", ")
+}
+
+// ── Panel controls (S3): pause/resume + unload ──────────────────────────────
+
+// handlePauseResume — POST /admin/pause | /admin/resume (admin key).
+// Pause = operator maintenance window: inference routes answer fast 503 and
+// demand-load is suppressed; MANUAL swaps still work (plan, S3). In-flight
+// requests run to completion — nothing is aborted.
+func (p *Proxy) handlePauseResume(w http.ResponseWriter, pause bool) {
+	verb := "resumed"
+	if pause {
+		verb = "PAUSED (inference 503, demand-load off; manual swaps still allowed)"
+	}
+	if p.paused.Swap(pause) != pause {
+		log.Printf("panel: router %s", verb)
+		p.emitState()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "paused": p.paused.Load()})
+}
+
+// handleUnload — POST /admin/models/unload (admin key).
+// Body: {"model":"<key>"} or {} (unload EVERY ready model). Reuses the same
+// stop path as sequenced swaps (stopOldSession): router-owned → killTree +
+// pool release; operator-owned → stop_cmd. A swap in flight refuses (409).
+func (p *Proxy) handleUnload(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "unreadable request body")
+		return
+	}
+	var req struct {
+		Model string `json:"model"`
+	}
+	if len(body) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "body must be {} or {\"model\":\"<key>\"}")
+			return
+		}
+	}
+	p.swapMu.Lock()
+	if p.swap.Phase != phaseIdle {
+		p.swapMu.Unlock()
+		writeError(w, http.StatusConflict, "swap_in_flight", "a swap is in flight — abort it first, then unload")
+		return
+	}
+	p.swapMu.Unlock()
+
+	var targets []string
+	if req.Model != "" {
+		canonical, ok := p.resolveModel(req.Model)
+		if !ok {
+			writeError(w, http.StatusNotFound, "model_not_found", fmt.Sprintf("unknown model %q", req.Model))
+			return
+		}
+		targets = []string{canonical}
+	} else {
+		for _, n := range sortedModelNames(p.cfg.Models) {
+			if p.modelReady(n) {
+				targets = append(targets, n)
+			}
+		}
+	}
+	if len(targets) == 0 {
+		writeError(w, http.StatusBadRequest, "not_loaded", "no ready models to unload")
+		return
+	}
+	results := map[string]any{}
+	for _, t := range targets {
+		if err := p.unloadModel(t); err != nil {
+			results[t] = err.Error()
+			continue
+		}
+		results[t] = "stopped"
+	}
+	p.emitState()
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "results": results})
+}
+
+// unloadModel — stop one ready model's session (swap stop-old path).
+func (p *Proxy) unloadModel(name string) error {
+	if !p.modelReady(name) {
+		return fmt.Errorf("not loaded")
+	}
+	base := p.effectiveBase(name)
+	ok, err := p.stopOldSession(name, base)
+	if !ok {
+		return err
+	}
+	log.Printf("unload: %q stopped (session on %s)", name, base)
+	return nil
 }

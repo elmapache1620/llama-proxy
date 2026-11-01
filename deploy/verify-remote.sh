@@ -32,15 +32,29 @@ if [ -n "${ADMINKEY:-}" ]; then
   check "S1 state 200 admin key"   200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/admin/state)"
   check "S1 state 401 service key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KEY" $ROUTER/admin/state)"
   check "S1 models 200 admin key"  200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/v1/models)"
-  check "S1 state version label"   v2.1-panel-s5 "$(curl -s -H "$AUTHA" $ROUTER/admin/state | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null)"
+  check "S1 state version label"   v2.1-panel-s6 "$(curl -s -H "$AUTHA" $ROUTER/admin/state | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null)"
   # ── S4: in-flight table ───────────────────────────────────────────────────
   check "S4 inflight 200 admin key"  200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/admin/inflight)"
-  check "S4 inflight 401 service key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ***" $ROUTER/admin/inflight)"
+  check "S4 inflight 401 service key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KEY" $ROUTER/admin/inflight)"
   EVIF="$(timeout 2 curl -s -N --user a:"$ADMINKEY" $ROUTER/admin/events | head -c 4000)"
   check "S4 events inflight frame"   yes "$(echo "$EVIF" | grep -q 'event: inflight' && echo yes)"
 
   # S5: state carries the runtime TTL block (config default: off)
   check "S5 ttl block in state"        '"ttl":{' "$(curl -s -H "$AUTHA" $ROUTER/admin/state)"
+  # ── S6: activity table + real token counts ────────────────────────────────
+  check "S6 activity 200 admin key"   200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/admin/activity)"
+  check "S6 activity 401 service key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" $ROUTER/admin/activity)"
+  # small live chat (max_tokens 8) → the newest activity row carries REAL
+  # tokens (the live vLLM always sends a usage block on non-stream 2xx)
+  curl -s -o /dev/null -H "$AUTH" -H 'Content-Type: application/json' \
+    -d '{"model":"qwen3.8-27b","max_tokens":8,"messages":[{"role":"user","content":"Hi"}]}' \
+    $ROUTER/v1/chat/completions
+  S6ROW="$(sleep 1; curl -s -H "$AUTHA" "$ROUTER/admin/activity?limit=1&sort=id&order=desc" | python3 -c 'import json,sys
+d=json.load(sys.stdin)
+r=d["rows"][0] if d["rows"] else {}
+print("%s %s %s %s" % (r.get("model","?"), r.get("status","?"), r.get("src","?"), r.get("out_tok",0)))' 2>/dev/null)"
+  check "S6 newest row is the live chat"  "qwen3.8-27b 200 usage" "$S6ROW"
+  check "S6 live row has real out tokens" "yes" "$(echo "$S6ROW" | awk '{exit !($4 ~ /^[1-9][0-9]*$/)}' && echo yes)"
   # ── S3: panel UI + controls (Basic auth: password = admin key) ─────────
   check "S3 panel 401 no creds"    401 "$(curl -s -o /dev/null -w '%{http_code}' $ROUTER/admin/)"
   check "S3 panel 200 Basic key"   200 "$(curl -s -o /dev/null -w '%{http_code}' --user admin:"$ADMINKEY" $ROUTER/admin/)"

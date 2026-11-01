@@ -20,6 +20,7 @@ llama-proxy-go contains code ported from **[llama-swap](https://github.com/mostl
 | `internal/logmon/group_test.go` | `internal/logmon/group_test.go` | verbatim |
 | `inflight.go` (S4) | `internal/server/inflight.go` | **adapted, not verbatim**: 250ms-batched response-byte updates, non-blocking outbox, and per-request cancel context ported as-is; wire format changed to full snapshots (upstream's upsert/remove envelopes dropped — our S2 snapshot doctrine); tracker trimmed to the router's needs (no response headers, no metadata) |
 | `ttl.go` (S5) | `internal/process/process_command.go` (per-process idle-unload timer) + `internal/config/load.go` (per-model `ttl` resolution: absent = inherit global, 0 = never) | **concept ported, re-implemented**: the per-process TTL timer becomes a single 1s sweep over router-owned state (no per-model process tree here); expiry reuses the swap scheduler's stop-old path (router-owned kill / operator-owned stop_cmd) so session bookkeeping stays identical to a manual unload; in-flight generations and paused router are never candidates |
+| `usage_vllm.go` (S6) | `internal/server/usage/vllm.go` (+ `api.go` usage-block semantics) | **modeled, not ported**: stdlib-only extractor (upstream rides gjson + the store framework; build plan §1 keeps go.mod at yaml.v3 + go-sqlite3); a bounded 256 KiB response-tail ring keeps the response unbuffered (C12.1) |
 
 No new dependencies were added: `go.mod` remains `gopkg.in/yaml.v3` +
 `github.com/mattn/go-sqlite3`.

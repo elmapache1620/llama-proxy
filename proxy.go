@@ -483,9 +483,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.handleInflightCancel(w, id) // S4: operator abort
 		case path == "/admin/ttl" && r.Method == http.MethodPost:
 			p.handleTtlSet(w, r) // S5: runtime TTL toggle
+		case path == "/admin/activity" && r.Method == http.MethodGet:
+			p.handleActivity(w, r) // S6: activity table + real token counts
 		default:
 			writeError(w, http.StatusNotFound, "not_found",
-				"route not allowed: /admin/ (panel UI), /admin/swap (GET/POST), /admin/swap/abort (POST), /admin/state (GET), /admin/events (GET,SSE), /admin/logs (GET,SSE), /admin/gpu (GET), /admin/pause (POST), /admin/resume (POST), /admin/models/unload (POST), /admin/inflight (GET), /admin/inflight/{id}/cancel (POST), /admin/ttl (POST)")
+				"route not allowed: /admin/ (panel UI), /admin/swap (GET/POST), /admin/swap/abort (POST), /admin/state (GET), /admin/events (GET,SSE), /admin/logs (GET,SSE), /admin/gpu (GET), /admin/pause (POST), /admin/resume (POST), /admin/models/unload (POST), /admin/inflight (GET), /admin/inflight/{id}/cancel (POST), /admin/ttl (POST), /admin/activity (GET)")
 		}
 		return
 	}
@@ -616,8 +618,10 @@ func (p *Proxy) forwardMetricsRoute(w http.ResponseWriter, r *http.Request) {
 // Panel (S4): every forwarded request is tracked in the in-flight table
 // under a derived context the admin panel can cancel (operator abort —
 // same upstream-abort semantics as a client disconnect, C12.7). On
-// completion the row lands in the recent ring with outcome, duration and
-// bytes/4 token estimates (S6 upgrades to real tokens).
+// completion the row lands in the recent ring with outcome and duration;
+// tokens are the REAL upstream counts when the response carried a usage
+// block, else the bytes/4 estimate (S6, usage_vllm.go). Model-routed
+// requests also land one row in the activity table (S6).
 func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string, body []byte, telemetryModel, telemetryUser string, stripHeaders []string, appendAfter func(http.ResponseWriter)) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(p.cfg.Proxy.RequestTimeout)*time.Second)
 	defer cancel()
@@ -633,6 +637,9 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string
 	var status int
 	var respBytes int64
 	var copyErr error
+	var respCT string // S6: response Content-Type (stream vs JSON detection)
+	var tr *tailReader // S6: bounded response-tail ring (nil until headers land)
+	t0 := time.Now()
 	// Runs before dcancel/cancel (LIFO), so the context states below still
 	// reflect WHO cancelled: ctx = client disconnect/timeout, dctx = operator.
 	defer func() {
@@ -657,7 +664,20 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string
 		default:
 			outcome = "ok"
 		}
-		p.inflight.Finalize(id, outcome, int64(len(body))/4, respBytes/4)
+		// S6: real token counts when a 2xx response carried a usage block
+		// (extractUsage over the retained tail); else the bytes/4 estimate.
+		// src marks which — the row carries it, the UI shows it.
+		inTok, outTok := int64(len(body))/4, respBytes/4
+		src := "estimate"
+		if status >= 200 && status < 300 && tr != nil {
+			if u, ok := extractUsage(tr.tail(), strings.Contains(strings.ToLower(respCT), "text/event-stream")); ok {
+				inTok, outTok, src = u.PromptTokens, u.CompletionTokens, "usage"
+			}
+		}
+		p.inflight.Finalize(id, outcome, inTok, outTok)
+		if telemetryModel != "" {
+			p.recordActivity(telemetryModel, status, inTok, outTok, time.Since(t0).Milliseconds(), src, id)
+		}
 	}()
 
 	var reqBody io.Reader
@@ -690,6 +710,8 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string
 	}
 	defer resp.Body.Close()
 	status = resp.StatusCode
+	respCT = resp.Header.Get("Content-Type")
+	tr = newTailReader(resp.Body) // S6: retain the tail for usage extraction
 	p.inflight.SetStatus(id, status)
 
 	strip := map[string]bool{}
@@ -707,7 +729,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string
 	w.WriteHeader(resp.StatusCode)
 
 	fw := &flushingWriter{w: w, track: func(n int) { p.inflight.AddResponseBytes(id, n) }}
-	if _, err := io.Copy(fw, resp.Body); err != nil {
+	if _, err := io.Copy(fw, tr); err != nil {
 		copyErr = err
 		if ctx.Err() == nil && dctx.Err() == nil {
 			log.Printf("upstream %s: copy: %v", targetURL, err)

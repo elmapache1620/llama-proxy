@@ -49,8 +49,8 @@ type inflightEntry struct {
 	// Completion fields (recent ring only):
 	Outcome    string `json:"outcome,omitempty"` // ok|error|canceled|aborted|no_response
 	DurationMs int64  `json:"duration_ms,omitempty"`
-	InTok      int64  `json:"in_tok,omitempty"`  // bytes/4 estimate (S6 replaces with real tokens)
-	OutTok     int64  `json:"out_tok,omitempty"` // bytes/4 estimate
+	InTok      int64  `json:"in_tok,omitempty"`  // real upstream tokens when a usage block was present (S6), else bytes/4 estimate
+	OutTok     int64  `json:"out_tok,omitempty"` // same
 }
 
 type inflightReq struct {

@@ -10,6 +10,12 @@ Mimics the vLLM surface the router touches:
 
 --load-delay simulates weight loading (sleeps BEFORE binding the port).
 --key-env reads the expected Bearer key from a named env var (never argv).
+
+S6 flags (vLLM-accurate usage semantics):
+  stream responses carry the usage chunk ONLY when the request sends
+  stream_options.include_usage (as real vLLM does); --no-usage drops the
+  usage block from non-stream responses too; --chat-error CODE answers chat
+  with that HTTP code (error-row path).
 """
 import argparse
 import json
@@ -25,11 +31,15 @@ ap.add_argument("--name", required=True)
 ap.add_argument("--key-env", default="")
 ap.add_argument("--load-delay", type=float, default=0.0)
 ap.add_argument("--chat-delay", type=float, default=0.0)
+ap.add_argument("--no-usage", action="store_true")
+ap.add_argument("--chat-error", type=int, default=0)
 args = ap.parse_args()
 
 KEY = os.environ.get(args.key_env, "") if args.key_env else ""
 NAME = args.name
 CHAT_DELAY = args.chat_delay  # S4: sleep before answering chat (simulate a long prefill / stuck generation)
+NO_USAGE = args.no_usage
+CHAT_ERROR = args.chat_error
 
 
 class H(BaseHTTPRequestHandler):
@@ -84,6 +94,8 @@ class H(BaseHTTPRequestHandler):
             t0 = time.time()
             if CHAT_DELAY > 0:
                 time.sleep(CHAT_DELAY)
+            if CHAT_ERROR:
+                return self._send(CHAT_ERROR, {"error": {"message": "fake chat error", "type": "fake_error"}})
             try:
                 if req.get("stream"):
                     self.send_response(200)
@@ -92,15 +104,18 @@ class H(BaseHTTPRequestHandler):
                     self.end_headers()
                     self.wfile.write(b'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"delta":{"content":"hi"},"index":0}]}\n\n')
                     self.wfile.flush()
-                    self.wfile.write(b'data: {"id":"c1","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}\n\n')
+                    if not NO_USAGE and (req.get("stream_options") or {}).get("include_usage"):
+                        self.wfile.write(b'data: {"id":"c1","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}\n\n')
                     self.wfile.write(b'data: [DONE]\n\n')
                     self.wfile.flush()
                 else:
-                    self._send(200, {
+                    body = {
                         "id": "c1", "object": "chat.completion",
                         "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
-                    }, headers={"X-Request-Id": "fake-req-1"})
+                    }
+                    if not NO_USAGE:
+                        body["usage"] = {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+                    self._send(200, body, headers={"X-Request-Id": "fake-req-1"})
             except OSError:
                 # S4: client (or router cancelling the upstream) went away
                 # mid-generation — the proxy's abort is visible HERE.

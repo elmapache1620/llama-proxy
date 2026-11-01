@@ -21,6 +21,7 @@
   nav a { color: var(--muted); text-decoration: none; padding: 4px 12px;
           border-radius: 6px; font-size: 13px; }
   nav a.on { color: var(--fg); background: var(--border); }
+  select { background:#0b0f14; border:1px solid var(--border); color:var(--fg); padding:3px 6px; border-radius:6px; font-size:12px; font-family:inherit; }
   main { padding: 14px 16px; max-width: 1200px; margin: 0 auto; }
   .banner { padding: 10px 14px; border-radius: 8px; margin-bottom: 12px;
             border: 1px solid var(--border); background: var(--panel); }
@@ -76,6 +77,7 @@ input[type=number] { background:#0b0f14; border:1px solid var(--line); color:var
   <span class="muted" id="uptime" style="font-size:12px"></span>
   <nav>
     <a href="#/status" id="nav-status">Status</a>
+    <a href="#/activity" id="nav-activity">Activity</a>
     <a href="#/logs" id="nav-logs">Logs</a>
   </nav>
 </header>
@@ -123,7 +125,7 @@ input[type=number] { background:#0b0f14; border:1px solid var(--line); color:var
     </div>
 
     <div class="card">
-      <h2>Recent <span class="muted" style="text-transform:none">— last 100 completions · token columns are bytes/4 estimates until S6</span></h2>
+      <h2>Recent <span class="muted" style="text-transform:none">— last 100 completions · in/out tokens: real from the upstream usage block, else bytes/4 estimate</span></h2>
       <div style="max-height:240px;overflow:auto">
       <table>
         <thead><tr>
@@ -154,6 +156,39 @@ input[type=number] { background:#0b0f14; border:1px solid var(--line); color:var
     </div>
   </section>
 
+  <section id="page-activity" hidden>
+    <div class="card">
+      <h2>Activity <span class="muted" style="text-transform:none">— every routed model request · tokens: real (usage block) or bytes/4 estimate (src) · times UTC</span></h2>
+      <div class="logbar">
+        <label>model
+          <select id="act-model"><option value="">all models</option></select></label>
+        <label>status
+          <select id="act-status">
+            <option value="">all</option>
+            <option>200</option><option>400</option><option>401</option>
+            <option>404</option><option>409</option><option>500</option>
+            <option>502</option><option>503</option>
+          </select></label>
+        <span id="act-totals" class="muted"></span>
+        <button id="act-refresh" style="margin-left:auto">Refresh</button>
+      </div>
+      <div style="max-height:calc(100vh - 340px);overflow:auto">
+        <table>
+          <thead><tr>
+            <th>time</th><th>model</th><th>status</th><th>in tok</th><th>out tok</th><th>latency</th><th>src</th><th>req id</th>
+          </tr></thead>
+          <tbody id="act-rows"></tbody>
+        </table>
+        <div id="act-empty" class="muted" style="padding:8px 12px;font-size:12px">no activity yet</div>
+      </div>
+      <div class="logbar" style="border-top:1px solid var(--border);border-bottom:0">
+        <button id="act-prev">← prev</button>
+        <span id="act-pageinfo" class="muted"></span>
+        <button id="act-next">next →</button>
+      </div>
+    </div>
+  </section>
+
   <section id="page-logs" hidden>
     <div class="card">
       <h2>Live logs <span class="muted" style="text-transform:none">— 100KB backlog per stream, then live</span></h2>
@@ -180,6 +215,7 @@ let IF = {inflight: [], recent: []}; // S4: latest /admin/inflight snapshot
 let logES = null;          // logs EventSource (re-created on stream change)
 const logLines = [];       // capped line buffer
 const LOG_MAX = 4000;
+const ACT = {page: 1, limit: 50, model: "", status: "", timer: null}; // S6
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 function flash(msg, isErr) {
@@ -342,6 +378,7 @@ function connectEvents() {
       renderStatus();
       renderTtl();
       renderLogStreams();
+      if (location.hash === "#/activity") actModelOptions();
     } catch (err) { console.error("bad state frame", err); }
   });
   es.addEventListener("inflight", (e) => {
@@ -355,6 +392,54 @@ function connectEvents() {
     if (es.readyState === EventSource.CLOSED) flash("state stream closed — check admin key", true);
   };
 }
+
+// ── Activity page (S6): paged request table + model/status filters ──────────
+// One REST poll every 3s while the page is visible (rows land from the
+// request path, so a slow poll is fine — no SSE needed for a history table).
+function actModelOptions() {
+  const sel = $("act-model");
+  sel.innerHTML = '<option value="">all models</option>' + (STATE?.models || []).map(m =>
+    `<option value="${esc(m.key)}" ${m.key === ACT.model ? "selected" : ""}>${esc(m.key)}</option>`).join("");
+}
+async function loadActivity() {
+  const q = new URLSearchParams({page: ACT.page, limit: ACT.limit, sort: "id", order: "desc"});
+  if (ACT.model) q.set("model", ACT.model);
+  if (ACT.status) q.set("status", ACT.status);
+  let d;
+  try {
+    const r = await fetch("/admin/activity?" + q);
+    if (!r.ok) throw new Error(r.status);
+    d = await r.json();
+  } catch (e) {
+    flash("activity: " + e.message, true);
+    return;
+  }
+  const rows = d.rows || [];
+  $("act-rows").innerHTML = rows.map(x => `<tr>
+    <td class="mono muted">${esc(x.ts)}</td>
+    <td class="mono">${esc(x.model)}</td>
+    <td class="mono" style="color:${x.status < 300 ? "var(--green)" : "var(--red)"}">${x.status}</td>
+    <td class="mono">${x.in_tok}</td>
+    <td class="mono">${x.out_tok}</td>
+    <td class="mono">${x.latency_ms}ms</td>
+    <td class="mono muted">${esc(x.src)}</td>
+    <td class="mono muted">${esc(x.req_id)}</td>
+  </tr>`).join("");
+  $("act-empty").style.display = rows.length ? "none" : "block";
+  const t = d.totals || {};
+  $("act-totals").textContent = `${t.rows ?? 0} rows · in ${t.in_tok ?? 0} · out ${t.out_tok ?? 0} tokens (filtered set)`;
+  const pages = Math.max(1, Math.ceil((d.total || 0) / ACT.limit));
+  $("act-pageinfo").textContent = `page ${d.page} of ${pages} · ${d.total} rows`;
+}
+function startActivityPoll() {
+  if (ACT.timer) return;
+  ACT.timer = setInterval(() => { if (location.hash === "#/activity") loadActivity(); }, 3000);
+}
+$("act-model").onchange = (e) => { ACT.model = e.target.value; ACT.page = 1; loadActivity(); };
+$("act-status").onchange = (e) => { ACT.status = e.target.value; ACT.page = 1; loadActivity(); };
+$("act-refresh").onclick = () => loadActivity();
+$("act-prev").onclick = () => { if (ACT.page > 1) { ACT.page--; loadActivity(); } };
+$("act-next").onclick = () => { ACT.page++; loadActivity(); };
 
 // ── logs page ───────────────────────────────────────────────────────────────
 function renderLogStreams() {
@@ -432,13 +517,18 @@ $("btn-clear").onclick = () => { logLines.length = 0; paintLog(); };
 
 // ── hash routing ────────────────────────────────────────────────────────────
 function route() {
-  const logs = location.hash === "#/logs";
-  $("page-status").hidden = logs;
+  const h = location.hash;
+  const logs = h === "#/logs";
+  const act = h === "#/activity";
+  $("page-status").hidden = logs || act;
   $("page-logs").hidden = !logs;
-  $("nav-status").className = logs ? "" : "on";
+  $("page-activity").hidden = !act;
+  $("nav-status").className = (logs || act) ? "" : "on";
+  $("nav-activity").className = act ? "on" : "";
   $("nav-logs").className = logs ? "on" : "";
   if (logs) connectLogs();
-  else if (logES) { logES.close(); logES = null; }
+  else if (act) { actModelOptions(); loadActivity(); startActivityPoll(); }
+  if (logES) { logES.close(); logES = null; }
 }
 window.addEventListener("hashchange", route);
 route();

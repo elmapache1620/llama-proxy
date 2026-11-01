@@ -95,6 +95,37 @@ config is safe either way) → `ops/stop-vllm.sh` must be in
 `/opt/llama-proxy/ops/` → re-run `deploy/verify-remote.sh` + the real swap test
 (`swap-test-procedure-2026-10-28.md`).
 
+## Panel (branch `panel/v1`)
+
+Owner-facing admin panel on `:8080/admin/` — build plan in
+`~/Hermes Documents/LLAMA-PROXY-PANEL-BUILD-PLAN-20261031.md` (S0–S7;
+S0–S6 done, S7 playground pending). Dual-key auth (S1): the admin key
+(`LLAMA_PROXY_ADMIN_KEY`, optional at boot — unset = panel disabled,
+`/admin/*` answers 404) opens `/admin/*` and also authenticates inference
+routes; the service key never opens the panel. All new routes live under
+`/admin/*` — the C12-governed portal path stays byte-identical.
+
+| Route | Purpose |
+|---|---|
+| `GET /admin/` | the panel (single-file UI, go:embed; Basic auth, password = admin key) |
+| `GET /admin/state` | full snapshot: models, swap, desired, pool, TTL, uptime, version |
+| `GET /admin/events` · `GET /admin/logs` | SSE: state/in-flight snapshots · proxy + per-model log streams |
+| `POST /admin/swap` · `POST /admin/swap/abort` | start load · kill an in-flight load |
+| `POST /admin/pause` · `POST /admin/resume` | operator maintenance window (fast 503) |
+| `POST /admin/models/unload` | stop one (or all) ready models |
+| `GET /admin/gpu` | router-side dcgm scrape (the panel browser can't reach :9400 — D3) |
+| `GET /admin/inflight` · `POST /admin/inflight/{id}/cancel` | live request table + operator abort (S4) |
+| `POST /admin/ttl` | runtime idle-unload toggle (S5; restart resets to config) |
+| `GET /admin/activity` | paged request log, model/status filters (S6) |
+
+**Real token counts (S6):** every routed model request lands a row in the
+`activity` table carrying the upstream usage-block counts when present
+(`src=usage`) or a bytes/4 estimate (`src=estimate`). Extraction reads a
+bounded 256 KiB response-tail window, so responses stay unbuffered (C12.1);
+stream usage appears only when the client sent `stream_options.include_usage`
+(vLLM semantics). The portal `usage` table is untouched (same 2xx-only gate,
+same estimates — C12.2/portal contract).
+
 ## Layout
 
 | File | Role |
@@ -104,9 +135,14 @@ config is safe either way) → `ops/stop-vllm.sh` must be in
 | `portpool.go` | 5800-6100 lazy-start pool with idempotent release |
 | `proxy.go` | auth, route allowlist, forwarding, unbuffered SSE relay, model polling |
 | `swap.go` | **v2**: background-load scheduler, `/admin/swap` control, swap-state /metrics |
-| `telemetry.go` | SQLite usage table — telemetry only, never billed (C12.2) |
+| `telemetry.go` | SQLite `usage` + `activity` tables — telemetry only, never billed (C12.2) |
+| `panel.go` · `sse.go` · `gpu.go` | **panel (S1–S5)**: admin routes + activity query, SSE bus + log streams, dcgm scrape, in-flight + TTL controls |
+| `usage_vllm.go` | **panel (S6)**: usage-block extractor + response-tail ring (real token counts, unbuffered) |
+| `ui/index.html` | panel UI (Status / Activity / Logs, go:embed, single file) |
 | `tests/run-local-tests.sh` | 18-test C12 acceptance battery (vs a live upstream) |
 | `tests/swap-local-test.sh` | **v2** 49-check scenario battery (fully local, fake vLLMs: `tests/fake_upstream.py`) |
+| `tests/inflight-test.sh` · `tests/ttl-test.sh` | **panel (S4/S5)** scenario batteries (fully local) |
+| `tests/activity-test.sh` | **panel (S6)** scenario battery (fully local) |
 
 ## Build
 

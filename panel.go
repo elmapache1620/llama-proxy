@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 
 	"llama-proxy-go/internal/event"
@@ -242,4 +243,116 @@ func (p *Proxy) handleTtlSet(w http.ResponseWriter, r *http.Request) {
 	p.ttlSet(req.Enabled, req.Seconds, req.Desired)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"ok": true, "ttl": p.ttlSnapshot()})
+}
+
+// ── Panel (S6): activity table + real token counts ──────────────────────────
+
+// activitySortCols — whitelist for the sort parameter (no client string ever
+// reaches the SQL ORDER BY).
+var activitySortCols = map[string]string{
+	"ts": "ts", "id": "id", "model": "model", "status": "status",
+	"in_tok": "in_tok", "out_tok": "out_tok", "latency_ms": "latency_ms",
+	"src": "src", "req_id": "req_id",
+}
+
+// handleActivity — GET /admin/activity (admin key): paged activity rows with
+// model/status filters, a whitelisted sort column, and the filtered-set token
+// totals for the UI header. One row per routed model request (any outcome —
+// recordActivity, S6); tokens are the real upstream counts (src=usage) or
+// bytes/4 estimates (src=estimate).
+//
+//	Query: page (≥1, default 1) · limit (1..200, default 50) ·
+//	sort (whitelisted column, default id) · order (asc|desc, default desc) ·
+//	model (exact config key) · status (exact integer).
+func (p *Proxy) handleActivity(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, _ := strconv.Atoi(q.Get("page"))
+	if page < 1 {
+		page = 1
+	}
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit < 1 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	col := activitySortCols[q.Get("sort")]
+	if col == "" {
+		col = "id"
+	}
+	order := "desc"
+	if q.Get("order") == "asc" {
+		order = "asc"
+	}
+
+	where := make([]string, 0, 2)
+	args := make([]any, 0, 2)
+	if m := q.Get("model"); m != "" {
+		where = append(where, "model = ?")
+		args = append(args, m)
+	}
+	if s := q.Get("status"); s != "" {
+		code, err := strconv.Atoi(s)
+		if err != nil || code < 0 {
+			writeError(w, http.StatusBadRequest, "bad_request", "status must be a non-negative integer")
+			return
+		}
+		where = append(where, "status = ?")
+		args = append(args, code)
+	}
+	whereSQL := ""
+	if len(where) > 0 {
+		whereSQL = " WHERE " + strings.Join(where, " AND ")
+	}
+
+	var total int
+	var sumIn, sumOut int64
+	if err := p.db.QueryRow(
+		"SELECT COUNT(*), COALESCE(SUM(in_tok),0), COALESCE(SUM(out_tok),0) FROM activity"+whereSQL,
+		args...,
+	).Scan(&total, &sumIn, &sumOut); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "activity query failed")
+		return
+	}
+
+	rows, err := p.db.Query(
+		"SELECT id, ts, model, status, in_tok, out_tok, latency_ms, src, req_id FROM activity"+
+			whereSQL+" ORDER BY "+col+" "+order+", id DESC LIMIT ? OFFSET ?",
+		append(args, limit, (page-1)*limit)...,
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "activity query failed")
+		return
+	}
+	defer rows.Close()
+
+	type rowOut struct {
+		ID        int64  `json:"id"`
+		TS        string `json:"ts"`
+		Model     string `json:"model"`
+		Status    int    `json:"status"`
+		InTok     int64  `json:"in_tok"`
+		OutTok    int64  `json:"out_tok"`
+		LatencyMs int64  `json:"latency_ms"`
+		Src       string `json:"src"`
+		ReqID     string `json:"req_id"`
+	}
+	out := make([]rowOut, 0, limit)
+	for rows.Next() {
+		var x rowOut
+		if err := rows.Scan(&x.ID, &x.TS, &x.Model, &x.Status, &x.InTok, &x.OutTok, &x.LatencyMs, &x.Src, &x.ReqID); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "activity row scan failed")
+			return
+		}
+		out = append(out, x)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"rows":   out,
+		"page":   page,
+		"limit":  limit,
+		"total":  total,
+		"totals": map[string]any{"rows": total, "in_tok": sumIn, "out_tok": sumOut},
+	})
 }

@@ -28,6 +28,16 @@ if [ ! -f "$DIR/env.d/keys" ]; then
   echo "=== NEW KEYS GENERATED — copy the service key to the portal/Hermes config now; it is not shown again ==="
   grep LLAMA_PROXY_SERVICE_KEY "$DIR/env.d/keys"
 fi
+# v2.3-keys: user-keys file (named direct-inference keys, name:hexkey per line).
+# Never regenerated here — provisioning is a deliberate, named operation.
+# If the config references it but the file is gone, the router fatals at boot
+# (fail-fast); this guard prevents that on a fresh env.d with an EMPTY file
+# (0 user keys) and tells the operator what to re-provision.
+if [ ! -f "$DIR/env.d/user-keys" ]; then
+  : > "$DIR/env.d/user-keys"
+  chmod 600 "$DIR/env.d/user-keys"
+  echo "WARN: $DIR/env.d/user-keys was missing — created EMPTY (0 user keys). Re-provision the named user keys (user-b/user-c/user-a/user-d + any retired grace entries) and restart the router."
+fi
 
 install -m 644 llama-proxy.service /etc/systemd/system/
 systemctl daemon-reload

@@ -43,8 +43,10 @@ rollback_if_armed() {
 # 11-03 incident: the window was aborted during the silent 300s gate and the
 # auto-rollback never ran — new keys + new binary were left installed under a
 # router that could not boot. An operator abort (Ctrl-C / dropped ssh) is still
-# a failed window and MUST roll back like any other failure.
-trap 'rollback_if_armed "aborted (SIGINT/SIGTERM) — window must not stay half-applied"' INT TERM
+# a failed window and MUST roll back like any other failure. HUP too: a dropped
+# ssh session is the most likely way this window dies, and the default action
+# would kill the shell with no rollback at all (what actually happened 11-03).
+trap 'rollback_if_armed "aborted (SIGHUP/SIGINT/SIGTERM) — window must not stay half-applied"' HUP INT TERM
 
 # ── 0. preflight (read-only) ───────────────────────────────────────────────
 [ -x "$STAGE" ] || fail "staged binary missing at $STAGE"

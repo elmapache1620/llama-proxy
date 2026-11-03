@@ -126,6 +126,45 @@ stream usage appears only when the client sent `stream_options.include_usage`
 (vLLM semantics). The portal `usage` table is untouched (same 2xx-only gate,
 same estimates — C12.2/portal contract).
 
+## v2.3 — named user keys + Basic-on-inference (branch `panel/v1`)
+
+**Auth model, three key classes** (all from on-box env/files, never committed,
+never in chat):
+
+| Key | Opens inference/state routes | Opens `/admin/*` | Telemetry label |
+|---|---|---|---|
+| service key (`LLAMA_PROXY_SERVICE_KEY`) | yes (C12, portal) | no | `portal-<sha4>` |
+| admin key (`LLAMA_PROXY_ADMIN_KEY`) | yes (owner direct) | **yes — only class that does** | `admin-<sha4>` |
+| user keys (`proxy.user_keys_file`, N named) | yes (User B/User C/User A/User D) | no | `<name>-<sha4>` |
+
+- **User keys file**: one `name:hexkey` per line (`name` =
+  `[a-z0-9][a-z0-9-]{0,31}`, key = 16–128 lowercase hex; `#` comments + blank
+  lines ignored). Unset `user_keys_file` = no user keys; set-but-missing or
+  any malformed line = **fatal at boot** (fail-fast, same class as the
+  service key). `portal`/`admin` are reserved names (they own the telemetry
+  label space); duplicate key values are rejected.
+- **Credential shapes**: inference/state routes accept **both** `Bearer
+  <key>` (C12 shape — the portal sends this and is byte-identically served)
+  and **`Basic anything:<key>`** (browser). The Basic acceptance is what
+  makes the panel **playground** work: the page authenticates the browser
+  once (password = admin key) and every same-origin fetch/EventSource
+  re-sends those Basic credentials — pre-v2.3 the inference routes parsed
+  Bearer only, so playground chat 401'd with "missing or malformed
+  Authorization header". Additive server-side leniency; no route, header,
+  or response on the portal path changed.
+- **Rotation**: keys live in `/opt/llama-proxy/env.d/keys` (service = line
+  1, vLLM upstream = line 2, admin = line 3) + the user-keys file, all 0600
+  on inferencehost. A rotation = new values on-box + router restart (the
+  router-managed vLLM children inherit the new upstream key from the router
+  env at load time — no separate vLLM re-fire). A retired key can ride
+  temporarily as a named user-keys entry (`retired-<sha4>`) for a grace
+  period, then is deleted.
+
+**Battery**: `tests/keys-test.sh` (34 checks: shape × class matrix, panel
+closure for user keys, fail-fast 401 messages, telemetry labels, boot
+fail-fast matrix). `verify-remote.sh` gains K1–K5 (deploy gate; K1–K3 need
+`USERKEY=`).
+
 ## Layout
 
 | File | Role |
@@ -236,4 +275,5 @@ See `deploy/`: `install-router.sh` (on inferencehost), `llama-proxy.service` (sy
 - `:8000` moves to `127.0.0.1` bind only after the router fronts it (needs a second
   vLLM restart — scheduled, not yet done).
 - Secrets live in `/opt/llama-proxy/env.d/keys` (0600) on inferencehost — generated there,
-  never committed, never in chat.
+  never committed, never in chat. User keys: `/opt/llama-proxy/env.d/user-keys`
+  (0600, `name:hexkey` per line — same rules).

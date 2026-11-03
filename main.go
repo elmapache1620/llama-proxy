@@ -30,7 +30,7 @@ import (
 )
 
 // version — build label surfaced on GET /admin/state (panel, S1).
-const version = "v2.2-wedge"
+const version = "v2.3-keys"
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
@@ -70,7 +70,18 @@ func main() {
 		log.Printf("admin: %s not set — /admin/* panel routes disabled (404) until it is provisioned", cfg.Proxy.AdminKeyEnv)
 	}
 
-	p, err := NewProxy(cfg, serviceKey, upstreamKey, adminKey)
+	// User keys (v2.3-keys): OPTIONAL — unset = none. Set-but-unreadable or
+	// malformed = fatal (fail-fast, same class as the service key).
+	var userKeys []UserKey
+	if cfg.Proxy.UserKeysFile != "" {
+		userKeys, err = loadUserKeys(cfg.Proxy.UserKeysFile)
+		if err != nil {
+			log.Fatalf("user keys: %v", err)
+		}
+		log.Printf("user keys: %d named key(s) loaded from %s (inference routes only — /admin/* stays admin-key-only)", len(userKeys), cfg.Proxy.UserKeysFile)
+	}
+
+	p, err := NewProxy(cfg, serviceKey, upstreamKey, adminKey, userKeys)
 	if err != nil {
 		log.Fatalf("proxy: %v", err)
 	}

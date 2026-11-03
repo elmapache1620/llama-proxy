@@ -210,7 +210,7 @@ check "S1-01 state 200 (admin key)"    "200" "$(curl -s -o /dev/null -w '%{http_
 STATE="$(curl -s -H "$ADMIN" "$ROUTER/admin/state")"
 check "S1-01b state has models+pool"   '"in_use"' "$STATE"
 check "S1-01c state uptime+version"    '"uptime_s"' "$STATE"
-check "S1-01d state version label"     "v2.2-wedge" "$STATE"
+check "S1-01d state version label"     "v2.3-keys" "$STATE"
 check "S1-02 state 401 service key"    "401" "$(curl -s -o /dev/null -w '%{http_code}' -H "$KEY" "$ROUTER/admin/state")"
 check "S1-03 state 401 no key"         "401" "$(curl -s -o /dev/null -w '%{http_code}' "$ROUTER/admin/state")"
 check "S1-04 admin key on /v1/models"  "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$ADMIN" "$ROUTER/v1/models")"

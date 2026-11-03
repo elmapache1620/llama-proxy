@@ -32,7 +32,7 @@ if [ -n "${ADMINKEY:-}" ]; then
   check "S1 state 200 admin key"   200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/admin/state)"
   check "S1 state 401 service key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KEY" $ROUTER/admin/state)"
   check "S1 models 200 admin key"  200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/v1/models)"
-  check "S1 state version label"   v2.2-wedge "$(curl -s -H "$AUTHA" $ROUTER/admin/state | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null)"
+  check "S1 state version label"   v2.3-keys "$(curl -s -H "$AUTHA" $ROUTER/admin/state | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null)"
   # ── S4: in-flight table ───────────────────────────────────────────────────
   check "S4 inflight 200 admin key"  200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/admin/inflight)"
   check "S4 inflight 401 service key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KEY" $ROUTER/admin/inflight)"
@@ -85,6 +85,20 @@ print("%s %s" % (r.get("src","?"), r.get("out_tok",0)))' 2>/dev/null)"
   check "S3 gpu 200"               200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/admin/gpu)"
   # dcgm should be live on inferencehost (router-side loopback scrape, D3):
   check "S3 gpu available (dcgm up)" true "$(curl -s -H "$AUTHA" $ROUTER/admin/gpu | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["available"]).lower())' 2>/dev/null)"
+  # ── v2.3-keys: named user keys + Basic-on-inference (playground fix) ────
+  # K4/K5 always (admin key is required for this section anyway).
+  # K1-K3 need USERKEY=<a key from inferencehost's user-keys file>.
+  check "K4 admin Basic → models 200 (playground fix)" 200 "$(curl -s -o /dev/null -w '%{http_code}' --user owner:"$ADMINKEY" $ROUTER/v1/models)"
+  check "K5 no-key 401 exact message" "missing or malformed Authorization header — service or admin key required" "$(curl -s $ROUTER/v1/models | python3 -c 'import json,sys; print(json.load(sys.stdin)["error"]["message"])' 2>/dev/null)"
+  if [ -n "${USERKEY:-}" ]; then
+    AUTHU="Authorization: Bearer"
+    AUTHU="$AUTHU $USERKEY"
+    check "K1 user key Bearer → models 200" 200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHU" $ROUTER/v1/models)"
+    check "K2 user key Basic → models 200"  200 "$(curl -s -o /dev/null -w '%{http_code}' --user u:"$USERKEY" $ROUTER/v1/models)"
+    check "K3 user key → /admin 401"        401 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHU" $ROUTER/admin/state)"
+  else
+    echo "      (USERKEY not set — K1-K3 user-key checks skipped)"
+  fi
 else
   echo "      (ADMINKEY not set — S1/S3 panel checks skipped)"
 fi

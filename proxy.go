@@ -42,6 +42,7 @@ type Proxy struct {
 	serviceKey  string
 	upstreamKey string
 	adminKey    string // panel (S1): empty = /admin/* disabled (404)
+	userKeys    []UserKey // v2.3-keys: named direct-inference keys (no panel access)
 	client      *http.Client
 	db          *sql.DB
 	pool        *PortPool
@@ -95,7 +96,7 @@ type Proxy struct {
 	lastAct map[string]time.Time // model → last activity (request start / 2xx completion)
 }
 
-func NewProxy(cfg Config, serviceKey, upstreamKey, adminKey string) (*Proxy, error) {
+func NewProxy(cfg Config, serviceKey, upstreamKey, adminKey string, userKeys []UserKey) (*Proxy, error) {
 	db, err := openTelemetry(cfg.Proxy.DBPath)
 	if err != nil {
 		return nil, fmt.Errorf("telemetry db: %w", err)
@@ -109,6 +110,7 @@ func NewProxy(cfg Config, serviceKey, upstreamKey, adminKey string) (*Proxy, err
 		serviceKey:  serviceKey,
 		upstreamKey: upstreamKey,
 		adminKey:    adminKey,
+		userKeys:    userKeys,
 		// No global client timeout: per-request context governs (C9.3) and
 		// client disconnect cancels the upstream request (C12.7).
 		client:    &http.Client{},
@@ -393,14 +395,24 @@ func (p *Proxy) firstReadyUpstream() (string, bool) {
 	return "", false
 }
 
-// ── auth (panel, S1): two keys ───────────────────────────────────────────────
+// ── auth (panel S1 + v2.3-keys): service / admin / named user keys ─────────
 //  - SERVICE key (portal, C12): required as before on the inference/state
-//    routes. The portal never sees the admin key.
-//  - ADMIN key (owner, A2): opens /admin/* (admin-key ONLY — the service key
-//    does not open the panel) and ALSO authenticates inference/state routes,
-//    which is the owner's key for using the router directly without the portal.
-//  - Admin key unset at boot: every /admin/* route answers 404 (panel
-//    disabled) and the service key remains the only accepted key.
+//    routes. The portal never sees the admin or user keys.
+//  - ADMIN key (owner, A2): opens /admin/* (admin-key ONLY) and ALSO
+//    authenticates inference/state routes (owner's direct access without the
+//    portal). Admin key unset at boot: every /admin/* route answers 404
+//    (panel disabled).
+//  - USER keys (v2.3-keys): N named keys from proxy.user_keys_file; each
+//    authenticates inference/state routes like the service key but does NOT
+//    open /admin/*. Telemetry label = "<name>-<sha4>".
+//
+// Credential SHAPES (v2.3-keys): both Bearer (C12 shape — portal, curl,
+// tooling) and Basic password (browser). Before v2.3 the inference routes
+// parsed Bearer only, so the panel playground — whose chat fetches ride on
+// the browser's re-sent Basic credentials from the /admin/ dialog — 401'd
+// with "missing or malformed Authorization header". The Bearer path is
+// byte-identical (the portal sees no change); Basic acceptance is an
+// additive server-side leniency on the same routes.
 
 const bearerPrefix = "Bearer "
 
@@ -419,10 +431,27 @@ func (p *Proxy) telemetryUser(key string) string {
 	return hex.EncodeToString(sum[:4])
 }
 
-// authCheck — inference/state routes: service key OR admin key.
+// keyToken — the key from either credential shape:
+//   - Bearer <key> (C12 shape: portal, terminal / curl / tooling)
+//   - Basic <anything>:<key> (browser — the panel dialog trick, S3:
+//     EventSource/fetch can't set headers, but the browser reuses the Basic
+//     credentials it was prompted for on the same origin; v2.3 extends this
+//     from /admin/* to the inference routes so the playground works)
+func keyToken(r *http.Request) (string, bool) {
+	if tok, ok := bearerToken(r); ok {
+		return tok, true
+	}
+	if _, pass, ok := r.BasicAuth(); ok {
+		return pass, true
+	}
+	return "", false
+}
+
+// authCheck — inference/state routes: service key OR admin key OR a named
+// user key (v2.3-keys). Bearer or Basic password.
 // Returns (ok, telemetry user label).
 func (p *Proxy) authCheck(w http.ResponseWriter, r *http.Request) (bool, string) {
-	tok, ok := bearerToken(r)
+	tok, ok := keyToken(r)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "authentication_error",
 			"missing or malformed Authorization header — service or admin key required")
@@ -434,23 +463,13 @@ func (p *Proxy) authCheck(w http.ResponseWriter, r *http.Request) (bool, string)
 	if p.adminKey != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(p.adminKey)) == 1 {
 		return true, "admin-" + p.telemetryUser(p.adminKey)
 	}
+	for _, uk := range p.userKeys {
+		if subtle.ConstantTimeCompare([]byte(tok), []byte(uk.Key)) == 1 {
+			return true, uk.Name + "-" + p.telemetryUser(uk.Key)
+		}
+	}
 	writeError(w, http.StatusUnauthorized, "authentication_error", "invalid key")
 	return false, ""
-}
-
-// adminToken — the admin key from either credential shape:
-//   - Bearer <admin key> (terminal / curl / portal-tooling)
-//   - Basic <anything>:<admin key> (browser — the panel dialog trick, S3:
-//     EventSource/fetch can't set headers, but the browser reuses the
-//     Basic credentials it was prompted for on the same origin)
-func adminToken(r *http.Request) (string, bool) {
-	if tok, ok := bearerToken(r); ok {
-		return tok, true
-	}
-	if _, pass, ok := r.BasicAuth(); ok {
-		return pass, true
-	}
-	return "", false
 }
 
 // adminCheck — /admin/* routes: ADMIN key only (Bearer or Basic password).
@@ -463,7 +482,7 @@ func (p *Proxy) adminCheck(w http.ResponseWriter, r *http.Request) bool {
 			"admin panel disabled (admin key not configured)")
 		return false
 	}
-	tok, ok := adminToken(r)
+	tok, ok := keyToken(r)
 	if ok && subtle.ConstantTimeCompare([]byte(tok), []byte(p.adminKey)) == 1 {
 		return true
 	}

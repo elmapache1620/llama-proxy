@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"regexp"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -24,6 +26,14 @@ type ProxyConfig struct {
 	// (owner's direct access, no portal). Empty env at boot = /admin/* disabled
 	// (404) so a deploy without the key keeps working.
 	AdminKeyEnv string `yaml:"admin_key_env"`
+	// UserKeysFile (v2.3-keys): path to a file of NAMED extra keys for direct
+	// inference access (one "name:hexkey" per line). Each key authenticates
+	// the inference/state routes exactly like the service key but does NOT
+	// open /admin/* (the panel stays admin-key-only, A2). Unset = no user
+	// keys. Set-but-unreadable or malformed = fatal at boot (fail-fast, same
+	// class as the service key). Keys are generated on-box, never committed,
+	// never transited in chat (redaction rule).
+	UserKeysFile string `yaml:"user_keys_file"`
 	DBPath         string `yaml:"db_path"`
 	RetryAfter     int    `yaml:"retry_after"`     // seconds, sent with 503 model_not_loaded (C12.6)
 	ModelsInterval int    `yaml:"models_interval"` // seconds, upstream /v1/models poll
@@ -189,6 +199,58 @@ func loadConfig(path string) (Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// ── user keys (v2.3-keys) ────────────────────────────────────────────────────
+
+// UserKey — a named extra key for direct inference access. Name = telemetry
+// label prefix (visible in the usage DB as "<name>-<sha4>"); Key = the secret
+// itself (never logged, never stored in the DB).
+type UserKey struct {
+	Name string
+	Key  string
+}
+
+var (
+	userKeyNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+	userKeyHexRe  = regexp.MustCompile(`^[0-9a-f]{16,128}$`)
+)
+
+// loadUserKeys — parse the user-keys file: one "name:hexkey" per line, blank
+// lines and # comments ignored. Fail-fast on any malformed line, duplicate
+// key value, or reserved name ("portal"/"admin" own the telemetry label
+// space). An empty file is valid (zero user keys).
+func loadUserKeys(path string) ([]UserKey, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	var out []UserKey
+	seen := map[string]string{} // key value → name (duplicate detection)
+	for i, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		name, key, found := strings.Cut(line, ":")
+		name = strings.TrimSpace(name)
+		key = strings.TrimSpace(key)
+		if !found || !userKeyNameRe.MatchString(name) {
+			return nil, fmt.Errorf("%s:%d: malformed line (want \"name:hexkey\", name = [a-z0-9][a-z0-9-]{0,31}) — got %q", path, i+1, raw)
+		}
+		if !userKeyHexRe.MatchString(key) {
+			return nil, fmt.Errorf("%s:%d: user %q — key must be 16-128 lowercase hex chars", path, i+1, name)
+		}
+		if name == "portal" || name == "admin" {
+			return nil, fmt.Errorf("%s:%d: name %q is reserved (telemetry label space)", path, i+1, name)
+		}
+		if prev, dup := seen[key]; dup {
+			return nil, fmt.Errorf("%s:%d: duplicate key value already assigned to %q", path, i+1, prev)
+		}
+		seen[key] = name
+		out = append(out, UserKey{Name: name, Key: key})
+	}
+	return out, nil
 }
 
 func trimSlash(s string) string {

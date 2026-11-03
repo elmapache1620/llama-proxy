@@ -125,7 +125,7 @@ check "S7-01c panel has model picker"       'id="pg-model"' "$PGHTML"
 check "S7-01d UI always sends include_usage" 'include_usage' "$PGHTML"
 check "S7-01e UI uses the S4 cancel route"  '/admin/inflight/' "$PGHTML"
 check "S7-01f panel 401 no key"             "401" "$(curl -s -o /dev/null -w '%{http_code}' "$ROUTER/admin/")"
-check "S7-02 version v2.1-panel-s7"         "v2.1-panel-s7" "$(curl -s -H "$ADMIN" "$ROUTER/admin/state")"
+check "S7-02 version v2.2-wedge"         "v2.2-wedge" "$(curl -s -H "$ADMIN" "$ROUTER/admin/state")"
 
 # ── S7-03..05: the exact playground wire shape (stream + include_usage) ──────
 # This IS what the UI's pgSend() posts; vLLM answers the final chunk with the

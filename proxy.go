@@ -54,12 +54,16 @@ type Proxy struct {
 
 	mu     sync.RWMutex
 	loaded map[string]map[string]bool // upstream base → model names currently loaded there
-	// deadBases — bases the router just STOPPED: polling a dying process can
+	// deadBases — bases the router just STOPPED (or that failed DeadPolls
+	// straight polls, 11-03 wedge fix): polling a dying process can
 	// still succeed for seconds after stop, and "keep last known on failure"
 	// would then advertise a dead model as ready (routing to a dead base → 502).
 	// modelReady is forced false for these bases until the window expires; a
 	// successful poll (e.g. operator restarted the session) clears the mark.
 	deadBases map[string]time.Time
+	// pollFail — base → consecutive /v1/models poll failures (11-03 wedge
+	// fix). At DeadPolls the base is declared dead (handleDeadBase).
+	pollFail map[string]int
 
 	// ── v2 swap scheduler state ──
 	swapMu   sync.Mutex
@@ -68,7 +72,11 @@ type Proxy struct {
 	dynamic  map[string]string    // model → router-started session base (pool port)
 	children map[string]*exec.Cmd // model → router-owned session process
 	cooldown map[string]time.Time // model → earliest retry after a failed load
-	closed   atomic.Bool          // set on shutdown; runSwap bails and cleans up
+	// stopIntent (11-03 wedge fix): model → the router is intentionally
+	// stopping its child right now (swap stop-old / unload / TTL). The
+	// death watcher (watchChild) must not treat our own kill as a crash.
+	stopIntent map[string]bool
+	closed     atomic.Bool // set on shutdown; runSwap bails and cleans up
 
 	// paused (panel, S3): operator pause — inference routes answer fast 503
 	// and demand-load is suppressed; MANUAL swaps still work (maintenance
@@ -111,9 +119,11 @@ func NewProxy(cfg Config, serviceKey, upstreamKey, adminKey string) (*Proxy, err
 		logs:      map[string]*logmon.Monitor{"proxy": proxyRing},
 		loaded:    make(map[string]map[string]bool),
 		deadBases: make(map[string]time.Time),
+		pollFail:  make(map[string]int),
 		dynamic:   make(map[string]string),
 		children:  make(map[string]*exec.Cmd),
 		cooldown:  make(map[string]time.Time),
+		stopIntent: make(map[string]bool),
 		swap:      SwapInfo{Phase: phaseIdle}, // zero value would be "" — RequestSwap would see it as "busy"
 		// S5: TTL runtime state initializes from config (restart resets to it).
 		ttlOn:   cfg.Proxy.TTL > 0,
@@ -171,6 +181,7 @@ func (p *Proxy) refreshModels(ctx context.Context) {
 		if err != nil {
 			cancel()
 			log.Printf("models poll %s: %v (keeping last known)", base, err)
+			p.pollFailNote(base) // 11-03 wedge fix: permanent death is not a blip
 			continue
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -183,6 +194,7 @@ func (p *Proxy) refreshModels(ctx context.Context) {
 		}
 		if resp.StatusCode != http.StatusOK || json.Unmarshal(body, &out) != nil {
 			log.Printf("models poll %s: %s (keeping last known)", base, resp.Status)
+			p.pollFailNote(base) // 11-03 wedge fix: permanent death is not a blip
 			continue
 		}
 		set := make(map[string]bool, len(out.Data))
@@ -193,6 +205,7 @@ func (p *Proxy) refreshModels(ctx context.Context) {
 		changed := !loadedSetEqual(p.loaded[base], set)
 		p.loaded[base] = set
 		delete(p.deadBases, base) // base answered fresh — it is (back) alive
+		delete(p.pollFail, base)  // 11-03 wedge fix: failure streak broken
 		p.mu.Unlock()
 		log.Printf("models poll %s: loaded %v", base, setKeys(set))
 		if changed {
@@ -203,6 +216,24 @@ func (p *Proxy) refreshModels(ctx context.Context) {
 	if anyChanged {
 		p.emitState()
 	}
+}
+
+// pollFailNote — 11-03 wedge fix: consecutive-failure accounting for one
+// base. After DeadPolls straight failures the base is declared dead via
+// handleDeadBase (router-owned pool session → cleared + re-loaded if it was
+// the desired model; static upstream → modelReady forced false so requests
+// get the fast 503 + demand-load path instead of a 502 black hole).
+// Called from the poll loop only — safe to call past the threshold on every
+// failed poll: handleDeadBase is idempotent.
+func (p *Proxy) pollFailNote(base string) {
+	p.mu.Lock()
+	p.pollFail[base]++
+	n := p.pollFail[base]
+	p.mu.Unlock()
+	if n < p.cfg.Proxy.DeadPolls {
+		return
+	}
+	p.handleDeadBase(base, fmt.Sprintf("%d consecutive poll failures", n))
 }
 
 // loadedSetEqual — two "model loaded here" sets (all-true maps).

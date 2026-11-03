@@ -157,7 +157,7 @@ sleep 1.5
 LISTENERS="$(ss -tln | grep -cE "[:.]$STATIC_PORT([^0-9]\$)" || true)"
 check "V2-06 static :$STATIC_PORT stopped" "0" "$LISTENERS"
 
-# ── V2-07/08: swap back → model-a demand-loaded, model-b (router-owned) killed DIRECTLY (no stop_cmd) ──
+# ── V2-07/08: swap back → model-a demand-loaded, model-b (router-owned) killed DIRECTLY (no stop_cmd) ─
 COLD_A="$(curl -s -o /dev/null -w '%{http_code}' -H "$KEY" -H 'Content-Type: application/json' \
   -d '{"model":"model-a","max_tokens":8,"messages":[{"role":"user","content":"Hi"}]}' "$ROUTER/v1/chat/completions")"
 check "V2-07 model-a now cold 503" "503" "$COLD_A"
@@ -167,6 +167,15 @@ for i in $(seq 1 30); do
   [ "$READY" = "True" ] && break; sleep 0.5
 done
 check "V2-08 model-a ready via pool port" "True" "$READY"
+# The stop-old phase (killing model-b's session) runs AFTER the ready flip.
+# v2.2 seeds the loaded set at flip time, so the flip is observable immediately
+# and the old ≥1s poll-latency slack is gone — wait for the stop to finish
+# before asserting model-b is cold.
+for i in $(seq 1 40); do
+  PH="$(curl -s -H "$ADMIN" "$ROUTER/admin/swap" | python3 -c 'import json,sys; print(json.load(sys.stdin)["phase"])' 2>/dev/null)"
+  [ "$PH" = "idle" ] && break; sleep 0.25
+done
+sleep 0.5
 B_STOPS="$(grep -c 'stop called' "$T/fake-stop.log" 2>/dev/null || echo 0)"
 check "V2-08 router-owned kill: stop_cmd still called once" "1" "$B_STOPS"
 READY_B2="$(curl -s -H "$KEY" "$ROUTER/v1/models" | python3 -c 'import json,sys; d=json.load(sys.stdin); print([m["ready"] for m in d["data"] if m["id"]=="model-b"][0])')"
@@ -187,13 +196,21 @@ for i in $(seq 1 30); do
 done
 check "V2-10 model-b ready" "True" "$READY"
 check "V2-10 chat via pool port" '"usage"' "$(curl -s -H "$ADMIN" -H 'Content-Type: application/json' -d '{"model":"model-b","max_tokens":8,"messages":[{"role":"user","content":"Hi"}]}' "$ROUTER/v1/chat/completions")"
+# The V2-09 swap evicted model-a; its stop-old phase runs AFTER the ready
+# flip. v2.2 seeds the loaded set at flip time (no more ≥1s poll slack), so
+# wait for the stop to finish before asserting settled pool state.
+for i in $(seq 1 40); do
+  PH="$(curl -s -H "$ADMIN" "$ROUTER/admin/swap" | python3 -c 'import json,sys; print(json.load(sys.stdin)["phase"])' 2>/dev/null)"
+  [ "$PH" = "idle" ] && break; sleep 0.25
+done
+sleep 0.5
 
 # ── S1: /admin/state + dual-key auth (panel) ─────────────────────────────────
 check "S1-01 state 200 (admin key)"    "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$ADMIN" "$ROUTER/admin/state")"
 STATE="$(curl -s -H "$ADMIN" "$ROUTER/admin/state")"
 check "S1-01b state has models+pool"   '"in_use"' "$STATE"
 check "S1-01c state uptime+version"    '"uptime_s"' "$STATE"
-check "S1-01d state version label"     "v2.1-panel-s7" "$STATE"
+check "S1-01d state version label"     "v2.2-wedge" "$STATE"
 check "S1-02 state 401 service key"    "401" "$(curl -s -o /dev/null -w '%{http_code}' -H "$KEY" "$ROUTER/admin/state")"
 check "S1-03 state 401 no key"         "401" "$(curl -s -o /dev/null -w '%{http_code}' "$ROUTER/admin/state")"
 check "S1-04 admin key on /v1/models"  "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$ADMIN" "$ROUTER/v1/models")"

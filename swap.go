@@ -231,6 +231,23 @@ func (p *Proxy) runSwap(model string, m ModelConfig) {
 		}
 		if p.checkModelReady(base, model, m) {
 			ready = true
+			// Close the flip→poll gap: readiness is PROVEN here (200 + name
+			// visible). Seed the loaded set NOW so modelReady is true the
+			// instant routing flips — otherwise a request landing in the
+			// ≤models_interval window before the next /v1/models poll sees
+			// "not ready + phase idle" and starts a DUPLICATE load of the
+			// same model (second session, orphaned child + pool port — found
+			// 11-03 in the wedge battery). The next poll confirms/overwrites.
+			p.mu.Lock()
+			if p.loaded[base] == nil {
+				p.loaded[base] = map[string]bool{}
+			}
+			p.loaded[base][model] = true
+			for _, a := range m.UpstreamNames {
+				p.loaded[base][a] = true
+			}
+			delete(p.deadBases, base)
+			p.mu.Unlock()
 			break
 		}
 	}
@@ -269,6 +286,124 @@ func (p *Proxy) runSwap(model string, m ModelConfig) {
 
 	p.finishSwap("", false)
 	log.Printf("swap: DONE %q → serving on %s (total %s)", model, base, time.Since(started).Round(time.Second))
+	// 11-03 wedge fix: from here on the load phase's wait goroutine is the
+	// ONLY thing watching this process. Keep watching it: a router-owned
+	// session can die at any time (the 11-03 incident — SIGKILL during a
+	// recovery fumble — went unnoticed forever: stale ready set → 502 loop,
+	// no demand-load, no self-heal).
+	go p.watchChild(model, c, base, port, waitCh)
+}
+
+// watchChild — 11-03 wedge fix: death watcher for a router-owned session
+// AFTER it flipped to serving. On death: clear the dynamic base + child +
+// pool port and re-fire the demand-load if the model was the desired one
+// (self-heal). Intentional stops are NOT crashes: stopIntent is set before
+// the router's own kills (stopOldSession → swap stop-old / unload / TTL) and
+// p.closed on shutdown.
+func (p *Proxy) watchChild(model string, c *exec.Cmd, base string, port int, waitCh <-chan error) {
+	werr := <-waitCh
+	if p.closed.Load() {
+		return // shutdown is killing everything — nothing to heal
+	}
+	p.swapMu.Lock()
+	cur, ok := p.children[model]
+	intentional := p.stopIntent[model]
+	if intentional {
+		delete(p.stopIntent, model)
+	}
+	// Claim the cleanup atomically: an operator unload may have raced us
+	// between Wait() waking and here.
+	if ok && cur == c && !intentional {
+		delete(p.children, model)
+		if p.dynamic[model] == base {
+			delete(p.dynamic, model)
+		}
+		wasDesired := p.desired == model
+		p.swapMu.Unlock()
+
+		p.pool.Release(port)
+		p.clearLoaded(base)
+		p.mu.Lock()
+		delete(p.pollFail, base)
+		p.mu.Unlock()
+		log.Printf("swap: %q DIED after ready (%v) — clearing base %s + pool port %d", model, werr, base, port)
+		p.emitState()
+		if wasDesired {
+			log.Printf("swap: %q was the desired model — re-firing demand load (self-heal)", model)
+			p.maybeDemandLoad(model)
+		}
+		return
+	}
+	p.swapMu.Unlock()
+	// Dropped, replaced, or intentionally stopped — not a crash.
+}
+
+// handleDeadBase — 11-03 wedge fix: a base that failed DeadPolls straight
+// polls (pollFailNote) is declared dead. Router-owned pool session → clear
+// the dynamic base + child + pool port and re-fire the demand-load if it
+// was the desired model. Static upstream → force modelReady false (requests
+// get the fast 503 + demand-load path instead of a 502 black hole).
+// Idempotent — safe on every failed poll past the threshold.
+func (p *Proxy) handleDeadBase(base, why string) {
+	p.swapMu.Lock()
+	if p.closed.Load() {
+		p.swapMu.Unlock()
+		return
+	}
+	// Router-owned pool session on this base? (one model per pool port)
+	victim := ""
+	for m, b := range p.dynamic {
+		if b == base {
+			if p.children[m] != nil {
+				victim = m
+				break
+			}
+		}
+	}
+	if victim != "" && p.swap.Model == victim && p.swap.Phase != phaseIdle {
+		// A fresh load of this model is in flight — it replaces the dead
+		// session; do not tear out its new child or port. If that load also
+		// fails, the next poll cycle re-evaluates.
+		p.swapMu.Unlock()
+		return
+	}
+	if victim != "" {
+		delete(p.children, victim)
+		delete(p.dynamic, victim)
+		delete(p.stopIntent, victim)
+		wasDesired := p.desired == victim
+		p.swapMu.Unlock()
+
+		if port, err := portOfBase(base); err == nil {
+			p.pool.Release(port)
+		}
+		p.clearLoaded(base)
+		p.mu.Lock()
+		delete(p.pollFail, base)
+		p.mu.Unlock()
+		log.Printf("swap: base %s DEAD (%s) — cleared router-owned session for %q", base, why, victim)
+		p.emitState()
+		if wasDesired {
+			log.Printf("swap: %q was the desired model — re-firing demand load (self-heal)", victim)
+			p.maybeDemandLoad(victim)
+		}
+		return
+	}
+	p.swapMu.Unlock()
+
+	// Static upstream (or a base with no live child — nothing to kill):
+	// force modelReady false until a poll succeeds again.
+	p.mu.Lock()
+	_, marked := p.deadBases[base]
+	if !marked {
+		p.deadBases[base] = time.Now().Add(time.Duration(p.cfg.Proxy.StopTimeout) * time.Second)
+		p.loaded[base] = map[string]bool{}
+		log.Printf("poll: base %s DEAD (%s) — modelReady forced false until a poll succeeds again", base, why)
+	}
+	p.mu.Unlock()
+	if !marked {
+		p.emitState()
+	}
 }
 
 // stopOldSession stops the session on oldBase. Router-owned → kill child
@@ -279,6 +414,12 @@ func (p *Proxy) stopOldSession(oldModel, oldBase string) (bool, error) {
 	p.swapMu.Lock()
 	c, owned := p.children[oldModel]
 	dynBase, isDyn := p.dynamic[oldModel]
+	if owned {
+		// 11-03 wedge fix: mark the kill as intentional BEFORE it lands —
+		// the death watcher (watchChild) must not read our own TERM as a
+		// crash and self-heal a session the operator meant to stop.
+		p.stopIntent[oldModel] = true
+	}
 	p.swapMu.Unlock()
 	if owned && isDyn && dynBase == oldBase {
 		log.Printf("swap: old session %q is router-owned — killing child directly", oldModel)

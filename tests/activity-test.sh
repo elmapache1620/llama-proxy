@@ -256,7 +256,7 @@ check "S6-16 404 allowlist lists /admin/activity (GET)" "/admin/activity (GET)" 
   "$(curl -s -H "$ADMIN" "$ROUTER/admin/bogus")"
 
 # ── S6-17: version label ─────────────────────────────────────────────────────
-check "S6-17 version v2.1-panel-s7" "v2.1-panel-s7" "$(curl -s -H "$ADMIN" "$ROUTER/admin/state")"
+check "S6-17 version v2.2-wedge" "v2.2-wedge" "$(curl -s -H "$ADMIN" "$ROUTER/admin/state")"
 
 echo "=== RESULT: $pass passed, $fail failed ==="
 [ "$fail" -eq 0 ]

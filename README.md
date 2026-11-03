@@ -187,17 +187,27 @@ once the `--served-model-name` contract flag is in effect.
 ```sh
 # dev key generated locally, never through chat (the transport redacts inline keys)
 umask 077 && [ -f .devkey ] || openssl rand -hex 16 > .devkey
+
+# Post-cutover (2026-11-03) the upstream is the router-managed pool child on
+# inferencehost's LOOPBACK (:5800) — reach it over SSH, never via LAN (:8000 is
+# stopped and ufw-closed). The child carries the real VLLM api-key (injected
+# by the live router from /opt/llama-proxy/env.d/keys, line 2) — fetch it the
+# same way, never printed, never pasted through chat.
+ssh -N -f -L 15800:127.0.0.1:5800 inferencehost
+VKEY="$(ssh inferencehost 'sed -n 2p /opt/llama-proxy/env.d/keys | cut -d= -f2')"
 LLAMA_PROXY_LISTEN=127.0.0.1:18080 \
-VLLM_UPSTREAM_BASE=http://<ROUTER_HOST>:8000 \
-LLAMA_PROXY_SERVICE_KEY="$(cat .devkey)" VLLM_API_KEY=***$(openssl .devkey)" \
+VLLM_UPSTREAM_BASE=http://127.0.0.1:15800 \
+LLAMA_PROXY_SERVICE_KEY="$(cat .devkey)" VLLM_API_KEY="$VKEY" \
   ./llama-proxy --config ./config.yaml &
-bash tests/run-local-tests.sh   # defaults to ROUTER=http://127.0.0.1:18080
+KEY="$(cat .devkey)" bash tests/run-local-tests.sh   # defaults to ROUTER=http://127.0.0.1:18080
 ```
 
 The battery exercises the router, not vLLM (per the contract: "run the C12 tests
 against the router's address"). It consumes a few hundred tokens on the upstream.
+Cold-model demand-load attempts in the dev instance fail harmlessly (no GPU on
+the dev box) — C12.6 only checks the fast 503 + Retry-After, not the load.
 
-## Contract test map (2026-10-28 result: 18/18)
+## Contract test map (2026-10-28 result: 18/18; re-verified 2026-11-03 post-cutover via tunnel)
 
 | C12 item | Behavior | Test |
 |---|---|---|

@@ -34,6 +34,16 @@ type ProxyConfig struct {
 	SwapCooldown int    `yaml:"swap_cooldown"` // seconds; after a FAILED load of model M, do not retry M for this long
 	StopCmd      string `yaml:"stop_cmd"`      // template run to stop the OLD model's session ({port} = its listener port); REQUIRED for sequenced swaps on one GPU
 	StopTimeout  int    `yaml:"stop_timeout"`  // seconds allowed for stop_cmd (must cover the script's TERM grace)
+	// ── v2 dead-session self-heal (11-03 wedge fix) ──
+	// DeadPolls — consecutive /v1/models poll failures for one base before it
+	// is declared DEAD. Without this, a permanent session death is
+	// indistinguishable from a transient blip ("keeping last known" keeps the
+	// stale ready set → modelReady stays true → requests 502 forever and no
+	// demand-load fires — the 11-03 wedge). Router-owned pool sessions get
+	// cleared + (if desired) re-loaded; static upstreams get modelReady
+	// forced false (fast 503 + demand-load instead of a 502 black hole).
+	// Default 5 (× models_interval seconds of silence).
+	DeadPolls int `yaml:"dead_polls"`
 	// ── panel (S3): GPU row source ──
 	// DcgmURL — Prometheus endpoint of dcgm-exporter. The router is
 	// co-located with the GPU (inferencehost), so loopback works regardless of ufw
@@ -124,6 +134,9 @@ func loadConfig(path string) (Config, error) {
 	}
 	if cfg.Proxy.StopTimeout == 0 {
 		cfg.Proxy.StopTimeout = 150
+	}
+	if cfg.Proxy.DeadPolls == 0 {
+		cfg.Proxy.DeadPolls = 5
 	}
 	if cfg.Proxy.DcgmURL == "" {
 		cfg.Proxy.DcgmURL = "http://127.0.0.1:9400/metrics"

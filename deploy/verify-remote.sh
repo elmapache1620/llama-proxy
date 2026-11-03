@@ -40,28 +40,31 @@ if [ -n "${ADMINKEY:-}" ]; then
   check "S4 events inflight frame"   yes "$(echo "$EVIF" | grep -q 'event: inflight' && echo yes)"
 
   # S5: state carries the runtime TTL block (config default: off)
-  check "S5 ttl block in state"        '"ttl":{' "$(curl -s -H "$AUTHA" $ROUTER/admin/state)"
+  # NB: bash pattern match, not `echo | grep -q` — pipefail + grep -q early
+  # exit SIGPIPEs the writer on payloads > pipe capacity (16384 B)
+  STATEJSON="$(curl -s -H "$AUTHA" $ROUTER/admin/state)"
+  check "S5 ttl block in state"        yes "$( [[ $STATEJSON == *'"ttl":{'* ]] && echo yes)"
   # ── S6: activity table + real token counts ────────────────────────────────
   check "S6 activity 200 admin key"   200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/admin/activity)"
-  check "S6 activity 401 service key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" $ROUTER/admin/activity)"
+  check "S6 activity 401 service key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KEY" $ROUTER/admin/activity)"
   # small live chat (max_tokens 8) → the newest activity row carries REAL
   # tokens (the live vLLM always sends a usage block on non-stream 2xx)
-  curl -s -o /dev/null -H "$AUTH" -H 'Content-Type: application/json' \
+  curl -s -o /dev/null -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
     -d '{"model":"qwen3.8-27b","max_tokens":8,"messages":[{"role":"user","content":"Hi"}]}' \
     $ROUTER/v1/chat/completions
   S6ROW="$(sleep 1; curl -s -H "$AUTHA" "$ROUTER/admin/activity?limit=1&sort=id&order=desc" | python3 -c 'import json,sys
 d=json.load(sys.stdin)
 r=d["rows"][0] if d["rows"] else {}
 print("%s %s %s %s" % (r.get("model","?"), r.get("status","?"), r.get("src","?"), r.get("out_tok",0)))' 2>/dev/null)"
-  check "S6 newest row is the live chat"  "qwen3.8-27b 200 usage" "$S6ROW"
+  check "S6 newest row is the live chat"  "qwen3.8-27b 200 usage" "$(echo "$S6ROW" | awk '{print $1, $2, $3}')"
   check "S6 live row has real out tokens" "yes" "$(echo "$S6ROW" | awk '{exit !($4 ~ /^[1-9][0-9]*$/)}' && echo yes)"
   # ── S7: playground (UI-only — verify the embedded surface + its wire shape)
   PGHTML="$(curl -s --user admin:"$ADMINKEY" $ROUTER/admin/)"
-  check "S7 panel has playground page"  yes "$(echo "$PGHTML" | grep -q 'id="page-playground"' && echo yes)"
-  check "S7 panel has Stop button"      yes "$(echo "$PGHTML" | grep -q 'id="pg-stop"' && echo yes)"
-  check "S7 UI always sends include_usage" yes "$(echo "$PGHTML" | grep -q 'include_usage' && echo yes)"
+  check "S7 panel has playground page"  yes "$( [[ $PGHTML == *'id="page-playground"'* ]] && echo yes)"
+  check "S7 panel has Stop button"      yes "$( [[ $PGHTML == *'id="pg-stop"'* ]] && echo yes)"
+  check "S7 UI always sends include_usage" yes "$( [[ $PGHTML == *include_usage* ]] && echo yes)"
   # small STREAMED chat = the playground's exact payload (stream + include_usage)
-  curl -sN -o /tmp/verify-pg-stream.txt -H "$AUTH" -H 'Content-Type: application/json' \
+  curl -sN -o /tmp/verify-pg-stream.txt -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
     -d '{"model":"qwen3.8-27b","messages":[{"role":"user","content":"Say hi"}],"max_tokens":24,"stream":true,"stream_options":{"include_usage":true}}' \
     $ROUTER/v1/chat/completions
   check "S7 stream usage chunk" yes "$(grep -q '"prompt_tokens"' /tmp/verify-pg-stream.txt && echo yes)"

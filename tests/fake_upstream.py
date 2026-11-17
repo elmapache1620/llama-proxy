@@ -102,7 +102,7 @@ class H(BaseHTTPRequestHandler):
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("X-Request-Id", "fake-req-1")
                     self.end_headers()
-                    self.wfile.write(b'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"delta":{"content":"hi"},"index":0}]}\n\n')
+                    self.wfile.write(b'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"delta":{"content":"hi"},"finish_reason":"stop","index":0}]}\n\n')
                     self.wfile.flush()
                     if not NO_USAGE and (req.get("stream_options") or {}).get("include_usage"):
                         self.wfile.write(b'data: {"id":"c1","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}\n\n')

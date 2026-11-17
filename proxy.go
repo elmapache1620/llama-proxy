@@ -41,7 +41,7 @@ type Proxy struct {
 	cfg         Config
 	serviceKey  string
 	upstreamKey string
-	adminKey    string // panel (S1): empty = /admin/* disabled (404)
+	adminKey    string    // panel (S1): empty = /admin/* disabled (404)
 	userKeys    []UserKey // v2.3-keys: named direct-inference keys (no panel access)
 	client      *http.Client
 	db          *sql.DB
@@ -89,11 +89,14 @@ type Proxy struct {
 
 	// ── panel (S5): TTL auto-unload (ttl.go) ──
 	ttlMu   sync.RWMutex
-	ttlOn   bool             // runtime: feature enabled
-	ttlSecs int              // runtime: idle seconds before unload (0 = off)
-	ttlDes  bool             // runtime: desired/serving model is TTL-eligible too (default false = stays warm)
+	ttlOn   bool // runtime: feature enabled
+	ttlSecs int  // runtime: idle seconds before unload (0 = off)
+	ttlDes  bool // runtime: desired/serving model is TTL-eligible too (default false = stays warm)
 	actMu   sync.Mutex
 	lastAct map[string]time.Time // model → last activity (request start / 2xx completion)
+
+	// ── panel (Tier 3): request capture (capture.go) ──
+	capture *captureRing // opt-in, in-memory, 20-entry capped ring
 }
 
 func NewProxy(cfg Config, serviceKey, upstreamKey, adminKey string, userKeys []UserKey) (*Proxy, error) {
@@ -113,20 +116,20 @@ func NewProxy(cfg Config, serviceKey, upstreamKey, adminKey string, userKeys []U
 		userKeys:    userKeys,
 		// No global client timeout: per-request context governs (C9.3) and
 		// client disconnect cancels the upstream request (C12.7).
-		client:    &http.Client{},
-		db:        db,
-		pool:      NewPortPool(cfg.Proxy.StartPort, cfg.Proxy.MaxPorts),
-		startTime: time.Now(),
-		bus:       event.NewDispatcher(),
-		logs:      map[string]*logmon.Monitor{"proxy": proxyRing},
-		loaded:    make(map[string]map[string]bool),
-		deadBases: make(map[string]time.Time),
-		pollFail:  make(map[string]int),
-		dynamic:   make(map[string]string),
-		children:  make(map[string]*exec.Cmd),
-		cooldown:  make(map[string]time.Time),
+		client:     &http.Client{},
+		db:         db,
+		pool:       NewPortPool(cfg.Proxy.StartPort, cfg.Proxy.MaxPorts),
+		startTime:  time.Now(),
+		bus:        event.NewDispatcher(),
+		logs:       map[string]*logmon.Monitor{"proxy": proxyRing},
+		loaded:     make(map[string]map[string]bool),
+		deadBases:  make(map[string]time.Time),
+		pollFail:   make(map[string]int),
+		dynamic:    make(map[string]string),
+		children:   make(map[string]*exec.Cmd),
+		cooldown:   make(map[string]time.Time),
 		stopIntent: make(map[string]bool),
-		swap:      SwapInfo{Phase: phaseIdle}, // zero value would be "" — RequestSwap would see it as "busy"
+		swap:       SwapInfo{Phase: phaseIdle}, // zero value would be "" — RequestSwap would see it as "busy"
 		// S5: TTL runtime state initializes from config (restart resets to it).
 		ttlOn:   cfg.Proxy.TTL > 0,
 		ttlSecs: cfg.Proxy.TTL,
@@ -138,6 +141,9 @@ func NewProxy(cfg Config, serviceKey, upstreamKey, adminKey string, userKeys []U
 	p.inflight = newInflightTracker(func(data []byte) {
 		event.Publish(p.bus, inflightEvent{payload: data})
 	})
+	// Tier 3: capture ring — OFF at boot; armed at runtime via
+	// POST /admin/capture (session-scoped, like the TTL toggle).
+	p.capture = newCaptureRing()
 	p.refreshModels(context.Background())
 	go p.pollLoop()
 	go p.ttlSweep() // S5: idle auto-unload
@@ -535,9 +541,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.handleTtlSet(w, r) // S5: runtime TTL toggle
 		case path == "/admin/activity" && r.Method == http.MethodGet:
 			p.handleActivity(w, r) // S6: activity table + real token counts
+		case path == "/admin/capture" && r.Method == http.MethodGet:
+			p.handleCaptureGet(w) // Tier 3: capture ring (anatomy view data)
+		case path == "/admin/capture" && r.Method == http.MethodPost:
+			p.handleCaptureSet(w, r) // Tier 3: runtime opt-in toggle
+		case path == "/admin/capture/clear" && r.Method == http.MethodPost:
+			p.handleCaptureClear(w) // Tier 3: drop the ring
 		default:
 			writeError(w, http.StatusNotFound, "not_found",
-				"route not allowed: /admin/ (panel UI), /admin/swap (GET/POST), /admin/swap/abort (POST), /admin/state (GET), /admin/events (GET,SSE), /admin/logs (GET,SSE), /admin/gpu (GET), /admin/pause (POST), /admin/resume (POST), /admin/models/unload (POST), /admin/inflight (GET), /admin/inflight/{id}/cancel (POST), /admin/ttl (POST), /admin/activity (GET)")
+				"route not allowed: /admin/ (panel UI), /admin/swap (GET/POST), /admin/swap/abort (POST), /admin/state (GET), /admin/events (GET,SSE), /admin/logs (GET,SSE), /admin/gpu (GET), /admin/pause (POST), /admin/resume (POST), /admin/models/unload (POST), /admin/inflight (GET), /admin/inflight/{id}/cancel (POST), /admin/ttl (POST), /admin/activity (GET), /admin/capture (GET/POST), /admin/capture/clear (POST)")
 		}
 		return
 	}
@@ -606,6 +618,13 @@ func (p *Proxy) forwardModelRoute(w http.ResponseWriter, r *http.Request, target
 		return
 	}
 	// Translate the served name to the name the upstream currently accepts (C5.1).
+	// Tier 3: seed the capture BEFORE the rewrite — the client-sent model
+	// name is gone after this line, and the seed rides the request context
+	// (nil when capture is OFF; forward() starts the entry from it).
+	if p.capture.Enabled() {
+		r = r.WithContext(context.WithValue(r.Context(), captureSeedCtxKey{},
+			newCaptureSeed(req.Model, body)))
+	}
 	body = p.rewriteModelField(body, canonical)
 	p.forward(w, r, p.effectiveBase(canonical)+targetPath, body, canonical, telemetryUser, nil, nil)
 }
@@ -684,10 +703,17 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string
 
 	id := p.inflight.Add(r, telemetryModel, dcancel)
 	p.noteActivity(telemetryModel) // S5: request start counts as activity
+	// Tier 3: start the capture entry (nil when OFF or on non-model routes —
+	// the seed only exists on model-routed requests, stashed by
+	// forwardModelRoute before the model-field rewrite).
+	var capEnt *captureEntry
+	if seed, ok := r.Context().Value(captureSeedCtxKey{}).(*captureSeed); ok && seed != nil {
+		capEnt = p.capture.Start(r.URL.Path, telemetryModel, seed.served, telemetryUser, seed)
+	}
 	var status int
 	var respBytes int64
 	var copyErr error
-	var respCT string // S6: response Content-Type (stream vs JSON detection)
+	var respCT string  // S6: response Content-Type (stream vs JSON detection)
 	var tr *tailReader // S6: bounded response-tail ring (nil until headers land)
 	t0 := time.Now()
 	// Runs before dcancel/cancel (LIFO), so the context states below still
@@ -728,6 +754,10 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string
 		if telemetryModel != "" {
 			p.recordActivity(telemetryModel, status, inTok, outTok, time.Since(t0).Milliseconds(), src, id)
 		}
+		if capEnt != nil { // Tier 3: finalize + publish the capture entry
+			capEnt.finish(status, outcome, time.Since(t0), inTok, outTok, src, respCT, respBytes)
+			p.capture.Store(capEnt)
+		}
 	}()
 
 	var reqBody io.Reader
@@ -762,6 +792,11 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string
 	status = resp.StatusCode
 	respCT = resp.Header.Get("Content-Type")
 	tr = newTailReader(resp.Body) // S6: retain the tail for usage extraction
+	respSrc := io.Reader(tr)
+	if capEnt != nil { // Tier 3: tee the body into the capture (bounded)
+		capEnt.respCT = respCT
+		respSrc = &capReader{r: tr, e: capEnt}
+	}
 	p.inflight.SetStatus(id, status)
 
 	strip := map[string]bool{}
@@ -779,7 +814,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, targetURL string
 	w.WriteHeader(resp.StatusCode)
 
 	fw := &flushingWriter{w: w, track: func(n int) { p.inflight.AddResponseBytes(id, n) }}
-	if _, err := io.Copy(fw, tr); err != nil {
+	if _, err := io.Copy(fw, respSrc); err != nil {
 		copyErr = err
 		if ctx.Err() == nil && dctx.Err() == nil {
 			log.Printf("upstream %s: copy: %v", targetURL, err)
@@ -829,7 +864,7 @@ type stateModel struct {
 	Base        string   `json:"base,omitempty"`
 	BaseKind    string   `json:"base_kind,omitempty"` // "static" | "pool"
 	PoolPort    int      `json:"pool_port,omitempty"`
-	PID         string   `json:"pid,omitempty"`       // router-started session only
+	PID         string   `json:"pid,omitempty"` // router-started session only
 	MaxModelLen int      `json:"max_model_len"`
 	Aliases     []string `json:"aliases,omitempty"`
 }
@@ -889,7 +924,7 @@ func (p *Proxy) stateJSON() ([]byte, error) {
 		"desired":          desired,
 		"demand_load":      p.cfg.Proxy.DemandLoad,
 		"paused":           p.paused.Load(), // S3: operator pause
-		"ttl":              p.ttlSnapshot(),  // S5: runtime TTL state (resets to config on restart)
+		"ttl":              p.ttlSnapshot(), // S5: runtime TTL state (resets to config on restart)
 		"cooldowns":        cool,
 		"router_upstreams": dyn,
 		"pool": map[string]any{

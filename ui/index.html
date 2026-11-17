@@ -5,11 +5,22 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>llama-proxy</title>
 <style>
+  /* palette set 11-16 (Phase 2, 8 palettes) — P1 Foundry (default) · P2 Deep
+     Teal · P3 Ember · P4 Paper · P5 Sky · P6 Pastel · P7 Forest · P8 Gala.
+     Values map onto the panel's variable names; light palettes (paper/sky/
+     pastel) darken --green/--red for contrast. */
   :root {
-    --bg: #0d1117; --panel: #161b22; --border: #30363d;
-    --fg: #c9d1d9; --muted: #8b949e; --green: #3fb950;
-    --red: #f85149; --amber: #d29922; --accent: #58a6ff;
+    --bg: #0b0f14; --panel: #121a24; --panel2: #0f1620;
+    --fg: #e8eef5; --muted: #8fa1b3; --border: #243140;
+    --green: #3fb950; --red: #f85149; --amber: #ffb454; --accent: #3ddc97;
   }
+  body[data-p="teal"]{--bg:#071214;--panel:#0d1e21;--panel2:#0a181b;--fg:#e6f2f0;--muted:#7fa3a0;--border:#1d3a3c;--accent:#2dd4bf;--amber:#fbbf24}
+  body[data-p="ember"]{--bg:#120d09;--panel:#1d150e;--panel2:#18110b;--fg:#f4ece2;--muted:#a89887;--border:#3a2c1e;--accent:#fb923c;--amber:#fde047}
+  body[data-p="paper"]{--bg:#f7f4ee;--panel:#fff;--panel2:#fbf9f4;--fg:#201c17;--muted:#6b6257;--border:#d8d0c2;--accent:#0f766e;--amber:#92400e;--green:#15803d;--red:#dc2626}
+  body[data-p="sky"]{--bg:#eef4f8;--panel:#fff;--panel2:#f6fafd;--fg:#16232e;--muted:#5c7185;--border:#c9d8e4;--accent:#0284c7;--amber:#b45309;--green:#15803d;--red:#dc2626}
+  body[data-p="pastel"]{--bg:#f2f0f8;--panel:#fff;--panel2:#f9f8fc;--fg:#2e2a45;--muted:#6f6a8a;--border:#ddd8ec;--accent:#8b5cf6;--amber:#b45309;--green:#15803d;--red:#dc2626}
+  body[data-p="forest"]{--bg:#0c1210;--panel:#131c18;--panel2:#101814;--fg:#e4efe8;--muted:#8aa396;--border:#263830;--accent:#4ade80;--amber:#facc15}
+  body[data-p="gala"]{--bg:#17171a;--panel:#1f1f24;--panel2:#1a1a1f;--fg:#f5f5f4;--muted:#a1a1aa;--border:#34343c;--accent:#eab308;--amber:#f472b6}
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--fg);
          font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
@@ -20,13 +31,13 @@
   nav { margin-left: auto; display: flex; gap: 4px; }
   nav a { color: var(--muted); text-decoration: none; padding: 4px 12px;
           border-radius: 6px; font-size: 13px; }
-  nav a.on { color: var(--fg); background: var(--border); }
-  select { background:#0b0f14; border:1px solid var(--border); color:var(--fg); padding:3px 6px; border-radius:6px; font-size:12px; font-family:inherit; }
+  nav a.on { color: var(--fg); background: color-mix(in srgb, var(--accent) 14%, var(--panel)); }
+  select { background:var(--panel2); border:1px solid var(--border); color:var(--fg); padding:3px 6px; border-radius:6px; font-size:12px; font-family:inherit; }
   main { padding: 14px 16px; max-width: 1200px; margin: 0 auto; }
   .banner { padding: 10px 14px; border-radius: 8px; margin-bottom: 12px;
             border: 1px solid var(--border); background: var(--panel); }
-  .banner.paused { border-color: var(--red); background: #2d1214; }
-  .banner.busy { border-color: var(--amber); background: #251d0e; }
+  .banner.paused { border-color: var(--red); background: color-mix(in srgb, var(--red) 14%, var(--panel)); }
+  .banner.busy { border-color: var(--amber); background: color-mix(in srgb, var(--amber) 16%, var(--panel)); }
   .banner .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
   .banner .err { color: var(--red); font-family: ui-monospace, monospace; font-size: 12px;
                  word-break: break-all; max-height: 72px; overflow: auto; width: 100%; }
@@ -46,8 +57,8 @@
   button { background: var(--border); color: var(--fg); border: 0; border-radius: 6px;
            padding: 4px 12px; font-size: 12px; cursor: pointer; }
   button:hover { filter: brightness(1.2); }
-  button.danger { background: #3d1518; color: var(--red); }
-  button.warn { background: #2d1d0e; color: var(--amber); }
+  button.danger { background: color-mix(in srgb, var(--red) 26%, var(--panel)); color: var(--red); }
+  button.warn { background: color-mix(in srgb, var(--amber) 26%, var(--panel)); color: var(--amber); }
   button:disabled { opacity: .45; cursor: default; }
   .kv { display: flex; gap: 24px; flex-wrap: wrap; padding: 8px 12px; font-size: 13px; }
   .kv div b { color: var(--muted); font-weight: 500; margin-right: 6px; }
@@ -62,7 +73,7 @@
   .logbar label { display: flex; gap: 5px; align-items: center; cursor: pointer; color: var(--muted); }
   .logbar label:has(input:checked) { color: var(--fg); }
   #logbox { margin: 0; padding: 10px 12px; height: calc(100vh - 220px); overflow: auto;
-            background: #010409; font-family: ui-monospace, "SF Mono", Menlo, monospace;
+            background: var(--panel2); font-family: ui-monospace, "SF Mono", Menlo, monospace;
             font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
   #logbox .lproxy { color: var(--fg); }
   #logbox .lmodel { color: var(--accent); }
@@ -74,11 +85,40 @@
   .pg-msg.pg-user { align-items: flex-end; }
   .pg-bubble { max-width: 80%; padding: 7px 11px; border-radius: 10px;
                white-space: pre-wrap; word-break: break-word; font-size: 13.5px; }
-  .pg-user .pg-bubble { background: #16324f; border: 1px solid #264d78; }
+  .pg-user .pg-bubble { background: color-mix(in srgb, var(--accent) 22%, var(--panel)); border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--panel)); }
   .pg-assistant .pg-bubble { background: var(--panel); border: 1px solid var(--border); }
   .pg-meta { font-size: 11px; margin-top: 3px; }
   .pg-user .pg-meta { text-align: right; }
-input[type=number] { background:#0b0f14; border:1px solid var(--border); color:var(--fg); padding:3px 6px; border-radius:6px; font-size:12px; font-family:inherit; }
+input[type=number] { background:var(--panel2); border:1px solid var(--border); color:var(--fg); padding:3px 6px; border-radius:6px; font-size:12px; font-family:inherit; }
+  /* Tier 3: capture page + anatomy */
+  .cap-ctrl { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; padding: 8px 12px; font-size: 13px; }
+  #cap-table tr[data-id] { cursor: pointer; }
+  #cap-table tr.sel td { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  .role { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; margin-right: 8px;
+          border: 1px solid var(--border); color: var(--muted); }
+  .role.system { color: var(--amber); border-color: var(--amber); }
+  .role.user { color: var(--accent); border-color: var(--accent); }
+  .role.assistant { color: var(--green); border-color: var(--green); }
+  .msg { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin-bottom: 8px;
+         white-space: pre-wrap; word-break: break-word; font-size: 13px; background: var(--panel2); }
+  .anat { padding: 10px 12px; }
+  .anat h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 14px 0 8px; }
+  .anat h3:first-child { margin-top: 0; }
+  .pv { display: flex; gap: 10px; padding: 3px 0; font-size: 13px; }
+  .pv b { color: var(--muted); font-weight: 500; min-width: 170px; }
+  .pv code, .pre { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
+  .pre { background: var(--panel2); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px;
+         white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow: auto; }
+  .chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .chip { border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px; font-size: 12px;
+          font-family: ui-monospace, monospace; }
+  .chip.ok { color: var(--green); border-color: var(--green); }
+  .chip.bad { color: var(--red); border-color: var(--red); }
+  .rawtab { display: flex; gap: 4px; margin: 8px 0; }
+  .rawtab button.on { outline: 2px solid var(--accent); }
+  /* palette switcher (Phase 2 set — screen only) */
+  .palettes { position: fixed; right: 12px; bottom: 12px; display: flex; flex-direction: column; gap: 8px; z-index: 9; }
+  .palettes button { width: 22px; height: 22px; border-radius: 50%; cursor: pointer; padding: 0; }
 </style>
 </head>
 <body>
@@ -90,6 +130,7 @@ input[type=number] { background:#0b0f14; border:1px solid var(--border); color:v
     <a href="#/status" id="nav-status">Status</a>
     <a href="#/playground" id="nav-playground">Playground</a>
     <a href="#/activity" id="nav-activity">Activity</a>
+    <a href="#/capture" id="nav-capture">Capture</a>
     <a href="#/logs" id="nav-logs">Logs</a>
   </nav>
 </header>
@@ -179,7 +220,7 @@ input[type=number] { background:#0b0f14; border:1px solid var(--border); color:v
       </div>
       <div id="pg-msgs"></div>
       <div class="logbar" style="border-top:1px solid var(--border);border-bottom:0">
-        <input type="text" id="pg-input" placeholder="say something…  (Enter to send)" style="flex:1;min-width:200px;background:#0b0f14;border:1px solid var(--border);color:var(--fg);padding:6px 10px;border-radius:6px;font-size:13px;font-family:inherit">
+        <input type="text" id="pg-input" placeholder="say something…  (Enter to send)" style="flex:1;min-width:200px;background:var(--panel2);border:1px solid var(--border);color:var(--fg);padding:6px 10px;border-radius:6px;font-size:13px;font-family:inherit">
         <button id="pg-send">Send</button>
         <button id="pg-stop" class="danger" hidden>Stop</button>
       </div>
@@ -216,6 +257,35 @@ input[type=number] { background:#0b0f14; border:1px solid var(--border); color:v
         <span id="act-pageinfo" class="muted"></span>
         <button id="act-next">next →</button>
       </div>
+    </div>
+  </section>
+
+  <section id="page-capture" hidden>
+    <div class="card">
+      <h2>Capture <span class="muted" style="text-transform:none">— opt-in request capture · in-memory only (a restart wipes it) · no headers or keys captured · newest 20 entries, 256 KB per side</span></h2>
+      <div class="cap-ctrl">
+        <span id="cap-state" class="muted">off</span>
+        <button id="btn-cap-toggle">Enable capture</button>
+        <button id="btn-cap-clear" class="warn">Clear</button>
+        <button id="cap-refresh" style="margin-left:auto">Refresh</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Captured requests <span class="muted" style="text-transform:none">— click a row for the anatomy</span></h2>
+      <div style="max-height:300px;overflow:auto">
+        <table id="cap-table">
+          <thead><tr>
+            <th>time</th><th>model</th><th>user</th><th>status</th><th>outcome</th>
+            <th>in tok</th><th>out tok</th><th>latency</th><th>req KB</th><th>resp KB</th>
+          </tr></thead>
+          <tbody id="cap-rows"></tbody>
+        </table>
+        <div id="cap-empty" class="muted" style="padding:8px 12px;font-size:12px">no captures — enable it above, then send a request</div>
+      </div>
+    </div>
+    <div class="card" id="cap-anat-card" hidden>
+      <h2>Anatomy <span class="muted" style="text-transform:none">— what actually went across the wire</span></h2>
+      <div id="cap-anat" class="anat"></div>
     </div>
   </section>
 
@@ -725,6 +795,174 @@ function paintLog() {
   if ($("autoscroll").checked) box.scrollTop = box.scrollHeight;
 }
 
+// ── Capture page (Tier 3): opt-in ring + anatomy view ──────────────────────
+// The ring lives in router memory only; this page polls it every 3s while
+// visible (like the activity table — no SSE for a history view).
+const CAP = { timer: null, sel: null, on: false, entries: [] };
+async function loadCapture() {
+  let d;
+  try {
+    const r = await fetch("/admin/capture");
+    if (!r.ok) throw new Error(r.status);
+    d = await r.json();
+  } catch (e) { flash("capture: " + e.message, true); return; }
+  CAP.on = !!d.enabled;
+  const st = $("cap-state");
+  st.textContent = (CAP.on ? "● ON" : "○ off") + ` — ${d.count}/${d.ring_size} in the ring`;
+  st.style.color = CAP.on ? "var(--accent)" : "";
+  const btn = $("btn-cap-toggle");
+  btn.textContent = CAP.on ? "Disable capture" : "Enable capture";
+  btn.className = CAP.on ? "danger" : "";
+  CAP.entries = d.captures || [];
+  $("cap-rows").innerHTML = CAP.entries.map(x => `<tr data-id="${x.id}">
+    <td class="mono muted">${esc(x.ts)}</td>
+    <td class="mono">${esc(x.model)}${x.served !== x.model ? `<span class="muted"> (sent ${esc(x.served)})</span>` : ""}</td>
+    <td class="mono muted">${esc(x.user)}</td>
+    <td class="mono" style="color:${x.status < 300 ? "var(--green)" : "var(--red)"}">${x.status}</td>
+    <td class="mono muted">${esc(x.outcome)}${x.req_truncated || x.resp_truncated ? " · ⚠trunc" : ""}</td>
+    <td class="mono">${x.in_tok}</td>
+    <td class="mono">${x.out_tok}</td>
+    <td class="mono">${x.latency_ms}ms</td>
+    <td class="mono muted">${(x.req_bytes / 1024).toFixed(1)}</td>
+    <td class="mono muted">${(x.resp_bytes / 1024).toFixed(1)}</td>
+  </tr>`).join("");
+  $("cap-empty").style.display = CAP.entries.length ? "none" : "block";
+  if (CAP.sel !== null) {
+    const e = CAP.entries.find(x => x.id === CAP.sel);
+    if (e) renderAnatomy(e);
+    else { CAP.sel = null; $("cap-anat-card").hidden = true; }
+  }
+}
+function renderAnatomy(e) {
+  const R = e.request || {}, RESP = e.response || {};
+  // parameters: everything except model / messages / tools (rendered below)
+  const SKIP = new Set(["model", "messages", "tools"]);
+  const pv = [];
+  for (const [k, v] of Object.entries(R)) {
+    if (SKIP.has(k)) continue;
+    const val = (typeof v === "object" && v !== null)
+      ? `<code>${esc(JSON.stringify(v))}</code>` : esc(String(v));
+    pv.push(`<div class="pv"><b>${esc(k)}</b><span>${val}</span></div>`);
+  }
+  const msgs = Array.isArray(R.messages) ? R.messages : [];
+  const msgHtml = msgs.map(m => {
+    const role = String(m.role || "?");
+    let content = m.content, note = "";
+    if (Array.isArray(content)) { // multimodal parts
+      content = content.map(p => (typeof p === "string") ? p : (p.text || `[${p.type || "part"}]`)).join("\n");
+      note = '<span class="muted"> (multimodal parts)</span>';
+    } else if (content === null || content === undefined) content = "";
+    return `<div class="msg"><span class="role ${esc(role)}">${esc(role)}</span>${esc(String(content))}${note}</div>`;
+  }).join("");
+  const tools = Array.isArray(R.tools) ? R.tools : [];
+  const toolHtml = tools.map(t => {
+    const f = t.function || t;
+    return `<div class="msg"><span class="role tool">tool</span><b>${esc(f.name || "?")}</b>` +
+      (f.description ? `<div class="muted" style="margin:4px 0">${esc(f.description)}</div>` : "") +
+      (f.parameters ? `<details><summary class="muted">parameters</summary><pre class="pre" style="margin-top:6px">${esc(JSON.stringify(f.parameters, null, 1))}</pre></details>` : "") +
+      `</div>`;
+  }).join("");
+  // response content: stream-assembled text, JSON choice, error doc, or raw
+  const chips = [`<span class="chip ${e.status < 300 ? "ok" : "bad"}">${e.status} · ${esc(e.outcome)}</span>`];
+  let respContent = "";
+  if (RESP.error !== undefined) {
+    respContent = JSON.stringify(RESP, null, 2);
+  } else if (RESP.stream) {
+    respContent = String(RESP.content || "");
+    if (RESP.finish_reason) chips.push(`<span class="chip">finish: ${esc(RESP.finish_reason)}</span>`);
+  } else if (RESP.raw !== undefined) {
+    respContent = String(RESP.raw);
+  } else {
+    const choice = (RESP.choices || [])[0];
+    respContent = (choice && choice.message && choice.message.content) ? choice.message.content
+      : (choice && choice.text ? choice.text : "");
+    if (choice && choice.finish_reason) chips.push(`<span class="chip">finish: ${esc(choice.finish_reason)}</span>`);
+  }
+  if (RESP.usage) chips.push(`<span class="chip">in ${RESP.usage.prompt_tokens} · out ${RESP.usage.completion_tokens} tok (usage)</span>`);
+  else chips.push(`<span class="chip">in ${e.in_tok} · out ${e.out_tok} tok (${esc(e.tok_src)})</span>`);
+  chips.push(`<span class="chip">${e.latency_ms}ms</span>`);
+  $("cap-anat").innerHTML = `
+    <div class="chips">${chips.join("")}</div>
+    <h3>Request — parameters</h3>
+    ${pv.length ? pv.join("") : '<div class="muted">none (messages only)</div>'}
+    <h3>Request — messages (${msgs.length})</h3>
+    ${msgHtml || '<div class="muted">no messages</div>'}
+    ${tools.length ? `<h3>Request — tools (${tools.length})</h3>${toolHtml}` : ""}
+    <h3>Response — content</h3>
+    <pre class="pre">${esc(respContent) || '<span class="muted">(empty)</span>'}</pre>
+    <div class="rawtab">
+      <button id="raw-req" class="on">raw request</button>
+      <button id="raw-resp">raw response</button>
+    </div>
+    <pre class="pre" id="raw-body"></pre>`;
+  let cur = "req";
+  const setRaw = (w) => {
+    cur = w;
+    $("raw-body").textContent = (w === "req" ? R : RESP)
+      ? JSON.stringify(w === "req" ? R : RESP, null, 2) : "(none)";
+    $("raw-req").className = w === "req" ? "on" : "";
+    $("raw-resp").className = w === "resp" ? "on" : "";
+  };
+  $("raw-req").onclick = () => setRaw("req");
+  $("raw-resp").onclick = () => setRaw("resp");
+  setRaw("req");
+  $("cap-anat-card").hidden = false;
+}
+$("btn-cap-toggle").onclick = async () => {
+  await act("/admin/capture", {enabled: !CAP.on}, CAP.on ? "capture: disarm" : "capture: arm");
+  loadCapture();
+};
+$("btn-cap-clear").onclick = async () => {
+  await act("/admin/capture/clear", undefined, "capture: clear");
+  CAP.sel = null; $("cap-anat-card").hidden = true;
+  loadCapture();
+};
+$("cap-refresh").onclick = loadCapture;
+$("cap-rows").addEventListener("click", (e) => {
+  const tr = e.target.closest("tr[data-id]");
+  if (!tr) return;
+  CAP.sel = parseInt(tr.dataset.id, 10);
+  document.querySelectorAll("#cap-rows tr.sel").forEach(x => x.classList.remove("sel"));
+  tr.classList.add("sel");
+  const entry = CAP.entries.find(x => x.id === CAP.sel);
+  if (entry) renderAnatomy(entry);
+});
+function startCapturePoll() {
+  if (CAP.timer) return;
+  CAP.timer = setInterval(() => { if (location.hash === "#/capture") loadCapture(); }, 3000);
+}
+
+// ── palette switcher (Phase 2 set — screen only, persisted per browser) ────
+const PALS = [["foundry", "#0b0f14", "#3ddc97"], ["teal", "#071214", "#2dd4bf"],
+              ["ember", "#120d09", "#fb923c"], ["paper", "#f7f4ee", "#0f766e"],
+              ["sky", "#eef4f8", "#0284c7"], ["pastel", "#f2f0f8", "#8b5cf6"],
+              ["forest", "#0c1210", "#4ade80"], ["gala", "#17171a", "#eab308"]];
+function applyPal(p) {
+  if (p === "foundry") delete document.body.dataset.p;
+  else document.body.dataset.p = p;
+  try { localStorage.setItem("lp-palette", p); } catch {}
+  document.querySelectorAll(".palettes button").forEach(b => {
+    b.style.outline = (b.dataset.p === p) ? "2px solid var(--accent)" : "2px solid rgba(128,128,128,.4)";
+  });
+}
+(function initPalette() {
+  const box = document.createElement("div");
+  box.className = "palettes";
+  box.setAttribute("aria-label", "Palette");
+  let saved = "foundry";
+  try { saved = localStorage.getItem("lp-palette") || "foundry"; } catch {}
+  for (const [name, bg, ac] of PALS) {
+    const b = document.createElement("button");
+    b.dataset.p = name;
+    b.title = name;
+    b.style.background = `linear-gradient(135deg,${bg} 50%,${ac} 50%)`;
+    b.onclick = () => applyPal(name);
+    box.appendChild(b);
+  }
+  document.body.appendChild(box);
+  applyPal(saved);
+})();
+
 // ── actions ─────────────────────────────────────────────────────────────────
 $("model-rows").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-act]");
@@ -764,17 +1002,22 @@ function route() {
   const logs = h === "#/logs";
   const act = h === "#/activity";
   const pg = h === "#/playground";
-  $("page-status").hidden = logs || act || pg;
+  const cap = h === "#/capture";
+  $("page-status").hidden = logs || act || pg || cap;
   $("page-logs").hidden = !logs;
   $("page-activity").hidden = !act;
   $("page-playground").hidden = !pg;
-  $("nav-status").className = (logs || act || pg) ? "" : "on";
+  $("page-capture").hidden = !cap;
+  $("nav-status").className = (logs || act || pg || cap) ? "" : "on";
   $("nav-activity").className = act ? "on" : "";
   $("nav-playground").className = pg ? "on" : "";
   $("nav-logs").className = logs ? "on" : "";
+  $("nav-capture").className = cap ? "on" : "";
   if (logs) connectLogs();
   else if (act) { actModelOptions(); loadActivity(); startActivityPoll(); }
   else if (pg) pgModelOptions();
+  else if (cap) loadCapture();
+  startCapturePoll();
   if (logES) { logES.close(); logES = null; }
 }
 window.addEventListener("hashchange", route);

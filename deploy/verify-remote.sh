@@ -32,7 +32,7 @@ if [ -n "${ADMINKEY:-}" ]; then
   check "S1 state 200 admin key"   200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/admin/state)"
   check "S1 state 401 service key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KEY" $ROUTER/admin/state)"
   check "S1 models 200 admin key"  200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/v1/models)"
-  check "S1 state version label"   v2.3-keys "$(curl -s -H "$AUTHA" $ROUTER/admin/state | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null)"
+  check "S1 state version label"   v2.4-capture "$(curl -s -H "$AUTHA" $ROUTER/admin/state | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null)"
   # ── S4: in-flight table ───────────────────────────────────────────────────
   check "S4 inflight 200 admin key"  200 "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" $ROUTER/admin/inflight)"
   check "S4 inflight 401 service key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KEY" $ROUTER/admin/inflight)"

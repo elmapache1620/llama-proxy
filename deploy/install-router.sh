@@ -14,7 +14,7 @@ install -m 755 "$BIN_SRC" "$DIR/llama-proxy"
 [ -f config.yaml ] || { echo "ERROR: config.yaml not next to this script"; exit 1; }
 install -m 644 config.yaml "$DIR/config.yaml"
 # vLLM session scripts from the sibling repo (must be scp'd into ops/ too)
-for f in serve-qwen38-27b.sh serve-nemotron35-30b.sh serve-nemotron35-super.sh switch-model.sh stop-vllm.sh; do
+for f in serve-qwen38-27b.sh serve-nemotron35-30b.sh serve-nemotron35-super.sh serve-ornith15-122b.sh switch-model.sh stop-vllm.sh; do
   [ -f "ops/$f" ] && install -m 755 "ops/$f" "$DIR/ops/$f"
 done
 

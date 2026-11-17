@@ -122,7 +122,7 @@ WBR="Authorization: Bearer"
 WBR="$WBR deadbeefdeadbeefdeadbeefdeadbeef"
 
 # ── 1. credential shapes × key classes on inference routes ──────────────────
-check "K01 version label v2.3-keys"      "v2.3-keys" "$(curl -s -H "$AB" "$ROUTER/admin/state")"
+check "K01 version label v2.5-singlegpu"      "v2.5-singlegpu" "$(curl -s -H "$AB" "$ROUTER/admin/state")"
 check "K02 service Bearer → models 200"  "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$SB" "$ROUTER/v1/models")"
 check "K03 admin Bearer → models 200"    "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$AB" "$ROUTER/v1/models")"
 check "K04 user Bearer → models 200"     "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$UB" "$ROUTER/v1/models")"

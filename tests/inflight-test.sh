@@ -174,7 +174,7 @@ check "S4-14 fresh SSE inflight bootstrap" "event: inflight" "$EV2"
 check "S4-14b fresh SSE recent history"    '"outcome":"canceled"' "$EV2"
 
 # ── S4-15: version label ─────────────────────────────────────────────────────
-check "S4-15 version v2.3-keys" "v2.3-keys" "$(curl -s -H "$ADMIN" "$ROUTER/admin/state")"
+check "S4-15 version v2.5-singlegpu" "v2.5-singlegpu" "$(curl -s -H "$ADMIN" "$ROUTER/admin/state")"
 
 echo "=== RESULT: $pass passed, $fail failed ==="
 [ "$fail" -eq 0 ]

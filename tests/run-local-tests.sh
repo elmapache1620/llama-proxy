@@ -80,7 +80,7 @@ if [ -n "$AK" ]; then
   check "S1 state 200 admin key"   "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" "$R/admin/state")"
   check "S1 state 401 service key" "401" "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" "$R/admin/state")"
   check "S1 models 200 admin key"  "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTHA" "$R/v1/models")"
-  check "S1 state version label"   "v2.3-keys" "$(curl -s -H "$AUTHA" "$R/admin/state")"
+  check "S1 state version label"   "v2.5-singlegpu" "$(curl -s -H "$AUTHA" "$R/admin/state")"
 else
   echo "      (ADMINKEY not set — S1 dual-key checks skipped)"
 fi

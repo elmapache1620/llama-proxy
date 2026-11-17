@@ -41,6 +41,7 @@ type ProxyConfig struct {
 	// ── v2 swap scheduler (Model-swap v2, Q-1 hub spec 10-28) ──
 	Desired      string `yaml:"desired"`       // model the router should have loaded at boot (optional)
 	DemandLoad   bool   `yaml:"demand_load"`   // a cold request triggers a background load (fallback); the request itself still gets fast 503+Retry-After (C12.6)
+	SingleGPU    bool   `yaml:"single_gpu"`    // 11-17: one GPU at high gpu-mem-util cannot host two sessions — the sequenced swap pre-stops the loaded model BEFORE spawning the new one (otherwise the new EngineCore fails its VRAM profile). False = dual-GPU zero-downtime ordering kept.
 	SwapCooldown int    `yaml:"swap_cooldown"` // seconds; after a FAILED load of model M, do not retry M for this long
 	StopCmd      string `yaml:"stop_cmd"`      // template run to stop the OLD model's session ({port} = its listener port); REQUIRED for sequenced swaps on one GPU
 	StopTimeout  int    `yaml:"stop_timeout"`  // seconds allowed for stop_cmd (must cover the script's TERM grace)

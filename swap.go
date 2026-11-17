@@ -160,6 +160,29 @@ func (p *Proxy) runSwap(model string, m ModelConfig) {
 		return
 	}
 
+	// Single-GPU pre-stop (added 11-17): on ONE GPU at high memory utilization,
+	// a second model can NEVER reach ready while the first's session holds the
+	// VRAM — the post-ready stop-old below is an architectural deadlock
+	// (proved live 11-17: ornith EngineCore asked 128.6 GiB with qwen resident,
+	// failed init in 33 s). With proxy.single_gpu, the already-loaded other
+	// session is stopped FIRST, then the target loads into freed VRAM. The swap
+	// window (stop + full cold load) has no serving model — same 2–5 min
+	// reality the spec item 3 always described, just not deadlocked.
+	if p.cfg.Proxy.SingleGPU {
+		if oldBase, oldModel := p.conflictingBase(model, ""); oldBase != "" {
+			log.Printf("swap: single-GPU — pre-stopping loaded %q (%s) before starting %q", oldModel, oldBase, model)
+			p.setPhase(phaseStoppingOld)
+			p.emitState()
+			if ok, err := p.stopOldSession(oldModel, oldBase); !ok {
+				p.failSwap(model, fmt.Sprintf("single-GPU pre-stop of %q failed: %v", oldModel, err))
+				return
+			}
+			time.Sleep(5 * time.Second) // let VRAM reclaim before the profile probe
+			p.setPhase(phaseLoading)
+			p.emitState()
+		}
+	}
+
 	port, err := p.pool.Acquire()
 	if err != nil {
 		p.failSwap(model, fmt.Sprintf("port pool: %v", err))

@@ -115,7 +115,7 @@ done
 check "W-01 model-w ready at boot (desired load)" "True" "$READY"
 W1_PORT="$(POOLPORT_OF model-w)"
 check "W-01b model-w on pool port" "159" "$W1_PORT"
-check "W-01c version is v2.3-keys" "v2.3-keys" "$(curl -s -H "$ADMIN" "$ROUTER/admin/state")"
+check "W-01c version is v2.5-singlegpu" "v2.5-singlegpu" "$(curl -s -H "$ADMIN" "$ROUTER/admin/state")"
 
 # ── W-02: THE INCIDENT — SIGKILL the router-owned pool session (11-03 10:58) ─
 W_PID="$(listener_pid $W1_PORT)"

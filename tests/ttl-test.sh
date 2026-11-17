@@ -247,7 +247,7 @@ N15752="$(grep -c 15752 "$T/stopB.log" 2>/dev/null || true)"
 check "S5-11d model-a never stopped" "0" "$N15752"
 
 # ── S5-12: version label ─────────────────────────────────────────────────────
-check "S5-12 version v2.3-keys" "v2.3-keys" "$(curl -s -H "$ADMIN" "$ROUTER_A/admin/state")"
+check "S5-12 version v2.5-singlegpu" "v2.5-singlegpu" "$(curl -s -H "$ADMIN" "$ROUTER_A/admin/state")"
 
 echo "=== RESULT: $pass passed, $fail failed ==="
 [ "$fail" -eq 0 ]

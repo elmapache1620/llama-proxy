@@ -7,9 +7,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.23'
+          go-version: '1.24'
       - name: gofmt
-        run: test -z "$(gofmt -l .)" || { echo "run: gofmt -w ."; gofmt -l .; exit 1; }
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "unformatted files:"
+            echo "$unformatted"
+            echo "fix with: gofmt -w ."
+            exit 1
+          fi
       - name: vet
         run: go vet ./...
       - name: unit tests
@@ -18,5 +25,6 @@ jobs:
         run: |
           go build -o llama-proxy .
           for t in swap-local-test keys-test wedge-test single-gpu-test; do
-            echo "== $t =="; bash tests/$t.sh | tail -1
+            echo "== $t =="
+            bash "tests/$t.sh" | tail -1
           done

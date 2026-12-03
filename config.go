@@ -33,7 +33,7 @@ type ProxyConfig struct {
 	// keys. Set-but-unreadable or malformed = fatal at boot (fail-fast, same
 	// class as the service key). Keys are generated on-box, never committed,
 	// never transited in chat (redaction rule).
-	UserKeysFile string `yaml:"user_keys_file"`
+	UserKeysFile   string `yaml:"user_keys_file"`
 	DBPath         string `yaml:"db_path"`
 	RetryAfter     int    `yaml:"retry_after"`     // seconds, sent with 503 model_not_loaded (C12.6)
 	ModelsInterval int    `yaml:"models_interval"` // seconds, upstream /v1/models poll
@@ -82,8 +82,8 @@ type ModelConfig struct {
 	Revision      string   `yaml:"revision"`        // C5.3 (informational here; the pin lives in ops/serve-*.sh)
 	CostPer1M     float64  `yaml:"cost_per_1m"`     // telemetry-only, never billed
 	OutCostPer1M  float64  `yaml:"out_cost_per_1m"` // telemetry-only, never billed
-	Cmd      string   `yaml:"cmd"`             // v2 lazy-start lane: shell command that starts this model's vLLM session; {port} is replaced with the assigned pool port. Ignored in v1 deployments (no cmd configured).
-	CmdDir   string   `yaml:"cmd_dir"`         // working directory for cmd (default: router's cwd)
+	Cmd           string   `yaml:"cmd"`             // v2 lazy-start lane: shell command that starts this model's vLLM session; {port} is replaced with the assigned pool port. Ignored in v1 deployments (no cmd configured).
+	CmdDir        string   `yaml:"cmd_dir"`         // working directory for cmd (default: router's cwd)
 	// TTL — per-model override of proxy.ttl (llama-swap convention):
 	// absent = inherit proxy.ttl; 0 = never (this model is TTL-immune);
 	// >0 = unload after this many idle seconds.

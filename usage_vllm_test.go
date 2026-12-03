@@ -105,7 +105,7 @@ func (o *oddReader) Read(p []byte) (int, error) {
 	if len(o.rest) == 0 {
 		return 0, io.EOF
 	}
-	n := 7 + (len(p)%13) // uneven, sometimes larger than p? no: 7..19
+	n := 7 + (len(p) % 13) // uneven, sometimes larger than p? no: 7..19
 	if n > len(p) {
 		n = len(p)
 	}

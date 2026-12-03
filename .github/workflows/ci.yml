@@ -1,0 +1,22 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { echo "run: gofmt -w ."; gofmt -l .; exit 1; }
+      - name: vet
+        run: go vet ./...
+      - name: unit tests
+        run: go test ./...
+      - name: behaviour batteries (no GPU required)
+        run: |
+          go build -o llama-proxy .
+          for t in swap-local-test keys-test wedge-test single-gpu-test; do
+            echo "== $t =="; bash tests/$t.sh | tail -1
+          done

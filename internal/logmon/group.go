@@ -2,7 +2,6 @@
 // internal/logmon/group.go). llama-swap is MIT licensed (Benson Wong, 2024);
 // see PORTED.md at the llama-proxy-go root for the full license text.
 
-
 package logmon
 
 import "io"

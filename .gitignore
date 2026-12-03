@@ -6,3 +6,8 @@ llama_proxy.db
 .devkey
 llama-proxy-v22wedge
 llama-proxy-v23keys
+# build artifacts
+llama-proxy-*
+*.db
+.devkey
+config.yaml

@@ -1,0 +1,122 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# llama-proxy — SHARED config (read by BOTH the Go and Python implementations)
+#
+# Architecture:
+#   users → upstream-client (public; third-party auth and billing)
+#                 → this router (private LAN path)
+#                     → vLLM (one model loaded at a time)
+#
+#   - NO user auth, NO user billing here. One shared service key guards the
+#     router (client → router). vLLM's own api-key is the second layer
+#     (router → vLLM).
+#   - SQLite usage table = INTERNAL TELEMETRY ONLY — never bill from it; settle on the upstream's own `usage` block.
+#   - SECRETS LIVE IN ENVIRONMENT VARIABLES, never in this file (it is committed).
+#   - Config key == served name: the name clients call.
+#     ops/serve-*.sh sets --served-model-name to exactly this key.
+# ─────────────────────────────────────────────────────────────────────────────
+
+proxy:
+  listen: "0.0.0.0:8080"      # decided 2026-10-27: LAN access; ufw on inferencehost must allow this port ONLY from the client host (pending with User A — C2.1)
+  start_port: 5800            # lazy-start pool (reserved for llama.cpp / extra instances; manual-swap phase uses upstream below)
+  max_ports: 301
+  health_timeout: 600         # s before a lazy-started model is declared failed (60GB bf16 loads take minutes)
+  request_timeout: 900        # s of generation allowed per request (256k-context runs are long; client enforces its own cap too)
+  service_key_env: LLAMA_PROXY_SERVICE_KEY   # client → router; requests without the right Bearer get 401
+  upstream_key_env: VLLM_API_KEY             # router → vLLM; injected as Bearer — client Authorization headers are NEVER forwarded
+  user_keys_file: /etc/llama-proxy/env.d/user-keys   # named user keys (name:hexkey per line; 0600, on-box). Inference routes only — /admin/* stays admin-key-only. Set-but-missing/malformed = fatal at boot.
+  db_path: llama_proxy.db
+  # ── v2 swap scheduler (llama-proxy-go v2/swap-scheduler; v1 ignores these fields) ──
+  # desired: model the router should have loaded at boot (optional).
+  #   qwen3.8-27b = the event-serving model (owner decision 2026-10-31, S3
+  #   panel deploy): after any router restart, the router re-loads it
+  #   automatically so the session/client model never sits cold.
+  desired: "qwen3.8-27b"
+  demand_load: true           # fallback trigger (spec 10-28): a cold request for a model the router can start (has cmd:) kicks off a background load; the request ITSELF still gets the fast 503+Retry-After (C12.6). Set false for control-endpoint-only swaps.
+  single_gpu: true            # 11-17 (v2.5): ONE H200 — the sequenced swap pre-stops the loaded model BEFORE starting the new one (a second 0.92-util session can never go ready — EngineCore VRAM profile fails; proved live 11-17 with ornith-vs-qwen). Swap window = stop + cold load; requests get 503+Retry-After (C12.6 unchanged).
+  swap_cooldown: 300          # s; after a FAILED load of model M, do not retry M for this long (single-flight is always on)
+  stop_cmd: "bash ops/stop-vllm.sh {port} --port-scope"   # how the router stops an OLD model's session on the static upstream ({port} = its listener port) during a sequenced swap. Router-managed pool-port sessions are stopped directly (no stop_cmd needed).
+  stop_timeout: 150           # s allowed for stop_cmd (covers its 60s TERM grace)
+
+models:
+  # ── Pool-lane models (v2 cmd: scheduler; ALL static :8000 bases removed 11-17) ──
+  # Bases poll per unique-URL, not per-model (config.go dedupe) — so the ONE
+  # remaining :8000 line (qwen's) was the entire ~43k-lines/day poll spam.
+  # Manual :8000 emergency sessions (incident runbooks) are reached by
+  # re-pointing Box/client base_url directly at :8000 — the router no longer
+  # fronts a static recovery base.
+  # WEIGHT-INVENTORY NOTE (11-17): to confirm a model's bytes exist, follow the
+  # snapshot symlinks into hub/blobs/ and stat the RESOLVED target — `du` on a
+  # model-local blobs/ dir under-reports shared/deduped content as symlink size.
+  # `cmd:` (v2) = shell command that starts this model's session; {port} is
+  # replaced with the assigned pool port; VLLM_HOST=127.0.0.1 keeps pool
+  # sessions loopback-only (the router is co-located on inferencehost). The sequenced
+  # single-GPU swap stops the old model's session first (stop_cmd / direct kill),
+  # then health-polls the new one, then flips routing. A cold request for a model
+  # that is not loaded gets the fast 503 + Retry-After (C12.6) while demand-load
+  # runs in the background.
+  # `upstream_names:` = names the upstream may report for this model
+  # (the served name once ops scripts run with --served-model-name, and the
+  # HF repo ID while flagless).
+
+  qwen3.8-27b:
+    upstream_names: ["qwen3.8-27b", "Qwen/Qwen3.8-27B"]
+    cmd: "VLLM_HOST=127.0.0.1 VLLM_PORT={port} bash ops/serve-qwen38-27b.sh"   # v2: router-managed start on a pool port (static :8000 base removed 11-17 — see models: header note)
+    check_endpoint: /health
+    max_model_len: 262144
+    hf_repo: Qwen/Qwen3.8-27B
+    revision: "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"   # C5.3 pin (verified on HF 2026-10-28)
+    cost_per_1m: 0.10       # telemetry-only fields — never billed (client bills sats)
+    out_cost_per_1m: 0.15
+
+  # ── Nemotron 3.5 Lightning 30B-A3B (MoE, ~3B active) — cmd: pool lane ──
+  # CORRECTED 11-17: the earlier "weights deleted, 1.1M stub" read was a DU
+  # UNDER-REPORT trap — the shards are deduplicated symlinks into the shared
+  # hub/blobs/ content pool (du on the model-local blobs/ dir sees only the
+  # symlink stubs, ~980K, NOT the bytes). Real verification: readlink -f each
+  # shard -> stat -c%s/-c%b -> 14/14 resolve to ~5G/634M real disk blocks in
+  # hub/blobs/72/…, sum 61 GiB == index total_size (65.8 GB). Weights ARE on
+  # disk. Owner showcase model (~400 tok/s from prior live session).
+  nemotron-3.5-lightning-30b:
+    upstream_names: ["nemotron-3.5-lightning-30b", "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"]
+    cmd: "VLLM_HOST=127.0.0.1 VLLM_PORT={port} bash ops/serve-nemotron35-30b.sh"   # v2 pool lane; serve script tested on H200 10-27; gpu-mem-util left at default (0.9) until boot verified
+    check_endpoint: /health
+    max_model_len: 262144
+    hf_repo: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+    revision: "a9904d24bcc1d289a1950fa9d2b978c47cf903b9"   # C5.3 pin (matches cached snapshot dir; = serve script --revision)
+    cost_per_1m: 0.15
+    out_cost_per_1m: 0.20
+
+  # ── Nemotron 3.5 Super (MOE family) — Comet 60B FP8, cmd: pool lane (Phase 4, 11-17) ──
+  # Owner override: key and served-name `nemotron-35-super` reflect the foundational
+  # Nemotron 3.5 Super MOE architecture rather than the Comet product name (breaks the
+  # family-version[-variant]-size naming convention; router does not enforce format).
+  # upstream_names includes the HF repo id (flagless-era names retired with the static base).
+  # TODO(C5.3): pin a --revision commit hash for MultiverseComputingCAI/Comet_60B_A12B_FP8
+  #   after a verified boot (weights re-verified present 2026-11-16: 62G; boot STILL UNTESTED as of 11-17).
+  nemotron-35-super:
+    upstream_names: ["nemotron-35-super", "MultiverseComputingCAI/Comet_60B_A12B_FP8"]
+    cmd: "VLLM_HOST=127.0.0.1 VLLM_PORT={port} bash ops/serve-nemotron35-super.sh"   # v2: pool lane (was dead static :8000 until Phase 4)
+    check_endpoint: /health
+    max_model_len: 262144
+    hf_repo: MultiverseComputingCAI/Comet_60B_A12B_FP8
+    revision: "1796ac47681ebf764dde0e34ae590e5090c8e085"   # C5.3 pin (11-17: = cached snapshot hash on inferencehost; boot pending verification)
+    cost_per_1m: 0.20   # telemetry-only — never billed
+    out_cost_per_1m: 0.25  # telemetry-only — never billed
+
+  # ── Ornith 1.5 122B (hybrid MoE, AWQ int4) — cmd: pool lane (registered Phase 4, 11-17) ──
+  # cyankiwi/Ornith-1.5-122B-AWQ-INT4 — arch Qwen3_5MoeForConditionalGeneration,
+  # hybrid linear attention + multimodal. Weights 80G on-box (re-verified 11-16).
+  # Serve template ops/serve-ornith15-122b.sh (hybrid flag set mirrors super).
+  # max_model_len 262144 PENDING verified boot — suspect (3) in the template header:
+  #   if hybrid SSM-state pressure appears, drop to 32768 here AND in the script.
+  # TODO(C5.3): capture the cached-snapshot revision hash after the first verified
+  #   boot, pin --revision in the script + revision: here.
+  ornith-1.5-122b:
+    upstream_names: ["ornith-1.5-122b", "cyankiwi/Ornith-1.5-122B-AWQ-INT4"]
+    cmd: "VLLM_HOST=127.0.0.1 VLLM_PORT={port} bash ops/serve-ornith15-122b.sh"
+    check_endpoint: /health
+    max_model_len: 262144
+    hf_repo: cyankiwi/Ornith-1.5-122B-AWQ-INT4
+    revision: "f37c82fdabf818ea4c8643aa63157b9f17f2ae0f"   # C5.3 pin — VERIFIED 11-17: booted offline at full 262144 ctx through the pool lane
+    cost_per_1m: 0.20   # telemetry-only — PROVISIONAL, never billed
+    out_cost_per_1m: 0.25
